@@ -1,0 +1,60 @@
+{
+ "hold_alap": {
+  "mutatok": {
+   "detail_corr": 0.9022650393233334,
+   "crater_ratio_median": 0.9598314009373489,
+   "crater_ratio_min": 0.08000504758663692,
+   "photometric_rmse": 0.015104727819561958,
+   "false_spots": 0,
+   "registration_rms_px": 1.5540405841915135
+  },
+  "lenyomat": {
+   "stack": "6c261ca4cd90e805",
+   "elesitett": "664f6f0af31a7427"
+  },
+  "mp": 97.0
+ },
+ "hold_telitett": {
+  "mutatok": {
+   "detail_corr": 0.6017076438480026,
+   "crater_ratio_median": 0.5807135825413606,
+   "crater_ratio_min": -0.0068911493489161955,
+   "photometric_rmse": 0.026329828426241875,
+   "false_spots": 0,
+   "registration_rms_px": 3.601064503410045
+  },
+  "lenyomat": {
+   "stack": "1938cb5551cf06db",
+   "elesitett": "531a8b4f556ca1ff"
+  },
+  "mp": 103.0
+ },
+ "hold_ugras": {
+  "mutatok": {
+   "detail_corr": 0.9084187757980537,
+   "crater_ratio_median": 0.9610382980445119,
+   "crater_ratio_min": 0.41737052709036504,
+   "photometric_rmse": 0.011726432479918003,
+   "false_spots": 0,
+   "registration_rms_px": 1.4010422369195181
+  },
+  "lenyomat": {
+   "stack": "940f0aec2940eb30",
+   "elesitett": "da2dabbb5319a7ff"
+  },
+  "mp": 68.3
+ },
+ "nap": {
+  "mutatok": {
+   "detail_corr": 0.8992198860318351,
+   "spot_depth_ratio_median": 0.9653826834806496,
+   "spot_depth_ratio_min": 0.7735229353717036,
+   "false_spots": 0
+  },
+  "lenyomat": {
+   "stack": "1c32eb6197e7523e",
+   "elesitett": "47ff1da0265449c7"
+  },
+  "mp": 288.4
+ }
+}

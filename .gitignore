@@ -21,3 +21,9 @@ Teszt_nap_truth/
 Teszt_nap2/
 Teszt_nap2_truth/
 nap/
+
+# Csapat-/feladatfájlok és átadási anyagok: nem a program része
+.claude/
+Claude-atadas-*/
+claude-feladat*
+claude-lathato.cmd

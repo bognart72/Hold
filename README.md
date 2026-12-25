@@ -273,6 +273,50 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.7 – robusztusabb stack, ugráskezelés, regressziós teszt
+
+Ez a változat összegyűjti a v0.6.1 óta készült, eddig fel nem töltött munkát (Hoshi 1–4. lépése és
+egy AP-mező-javítás), és mindet szintetikus, ismert igazságú anyagon mérve rögzíti.
+
+**Új a stackben**
+- **Sigma-clip** (alap: 2,5σ, `--sigma-clip`, `--no-sigma-clip`): pixelenként kiszűri a kiugró
+  értékeket (repülő madár, kozmikus/hő-pixel, illesztési hiba).
+- **Telítettségi maszk** (alap: be, `--no-sat-mask`, `--sat-level 0.98`): a beégett pixelek súlya
+  2%-ra csökken (nem nullára, hogy erősen beégett anyagon se omoljon össze a súlyozás). Szintetikus
+  beégett anyagon minden mutatóban jobb, normál anyagon semleges.
+- **Ugráskezelés** (alap: ki, `--ugras-kezeles`): meglökött távcső, nagy ugrás – a képben maradó
+  ugrásnál a kockák megmaradnak, a kilengő (képből kicsúszó) kockák kiesnek.
+  `--dominans-terulet` (ránagyított felszínrészlethez: csak a leggyakrabban mutatott terület marad,
+  `--klaszter-sugar px`), `--ref-point x,y` (csak a pont körüli területet mutató kockák).
+- Kapcsolók méréshez: `--drizzle 1.5` (vegyes eredmény, nem alap), `--linearize-gamma`, `--ecc-warm`.
+- **AP-mező többléptékű kitöltése** és **AP-hézagok pótlása** a gyengén strukturált peremen (Hold).
+
+**Mérés: az AP-mező-javítás nélkül és vele** (`tools/regresszio.py`, seed 7, `--half-box 16`)
+
+| eset | részlethűség nélküle → vele | kráterkontraszt-medián | legrosszabb kráter |
+|---|---|---|---|
+| normál Hold | 0,8927 → **0,9023** | 0,963 → 0,960 | 0,076 → 0,080 |
+| beégett Hold (expozíció 1,8) | 0,5966 → **0,6017** | 0,599 → 0,581 | ≈ |
+| ugró/kilengő Hold | 0,8990 → **0,9084** | 0,969 → 0,961 | 0,099 → **0,417** |
+| Nap | 0,8977 → 0,8992 | 0,970 → 0,965 | ≈ |
+
+A részlethűség minden Hold-esetben 0,005–0,010-zel jobb, a Nap semleges; ára Holdon kb. 20–30% több
+futásidő. Ezért alapértelmezett marad.
+
+**Regressziós teszt egy paranccsal**
+
+```
+python tools/regresszio.py              # 4 szintetikus eset, összevetés az alapállapottal
+python tools/regresszio.py --rogzit     # szándékos javítás után: új alapállapot
+python tools/regresszio.py --eset hold_alap -- --no-sat-mask   # egy eset, extra kapcsolóval
+```
+
+Esetek: normál, beégett és ugró Hold, Nap. A mutatók (részlethűség, kráterkontraszt / foltmélység,
+fotometriai hiba, hamis foltok, illesztési maradék) tűréssel vetődnek össze a
+`tools/regresszio_alap.json`-nal; a kimenet SHA-256 lenyomata megmutatja, hogy bitre azonos-e.
+Kilépési kód: 0 rendben, 1 romlás, 2 hiba. Minden kódmódosítás után ezt érdemes lefuttatni
+(kb. 15 perc).
+
 ## v0.6 – dekonvolúciós élesítés a Hold pereméből mért PSF-fel
 
 A régi wavelet-élesítés minden felvételre ugyanazt a fix rétegerősséget használta. A v0.6 helyette **megméri**, mennyire mosódott el a stack, és ezt az elmosódást **visszafordítja** (dekonvolúció). Holdnál ez az alapértelmezés (`--sharpen-mode auto`, a felületen **Dekonvolúciós élesítés**). Ha a perem nem mérhető (pl. vékony sarló), a program a régi wavelet-élesítést használja.

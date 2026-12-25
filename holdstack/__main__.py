@@ -66,6 +66,8 @@ def main():
                    help="'mineral moon' színerősítés (alap: 4; Holdnál mindig készül, 0 = mégse)")
     p.add_argument("--deconv-strength", type=float, default=0.7,
                    help="dekonvolúciós élesítés erőssége 0-1 (alap: 0.7; nagyobb = élesebb, de zajosabb)")
+    p.add_argument("--no-kiegyenlites", dest="kiegyenlites", action="store_false",
+                   help="ne készüljön _kiegyenlitett (kivilágosított, színegyensúlyozott) kép")
     p.add_argument("--no-psf-helyfuggo", dest="psf_helyfuggo", action="store_false",
                    help="egyetlen PSF a dekonvolúcióhoz (alap: helyfüggő, a perem szektoronként mérve)")
     p.add_argument("--sigma-clip", type=float, default=None,
@@ -146,7 +148,7 @@ def _config(a, v, sharpen):
                  target="sun" if a.target in ("sun", "nap") else "moon", dust=a.dust,
                  sun_enhance=not a.no_sun_enhance, sun_detail=not a.no_sun_detail, facula_gain=a.facula,
                  sharpen_mode=a.sharpen_mode, deconv_strength=a.deconv_strength,
-                 psf_helyfuggo=a.psf_helyfuggo,
+                 psf_helyfuggo=a.psf_helyfuggo, kiegyenlites=a.kiegyenlites,
                  **_extra(a))
 
 

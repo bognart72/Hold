@@ -123,6 +123,8 @@ class App(tk.Tk):
                 ("ugras", "Ugró/kilengő kockák kezelése (meglökött távcső)", False),
                 ("dominans", "Ránagyított részlet: domináns terület válogatása", False),
                 ("trial", "Próbafuttatásos kalibráció a futás elején", False),
+                ("psf_hf", "Helyfüggő élesítés (PSF szektoronként a peremből)", True),
+                ("kiegy", "Kivilágosított, színegyensúlyozott kép is (_kiegyenlitett)", True),
                 ("stretch", "Automatikus széthúzás (alapból ki – beéghet)", False)], start=11):
             v = tk.BooleanVar(value=default)
             ttk.Checkbutton(opt, text=text, variable=v).grid(row=r, column=0, columnspan=3, sticky="w")
@@ -245,6 +247,8 @@ class App(tk.Tk):
         self.vars["deconv_strength"].set("0.7")
         self.flags["deconv"].set(True)
         self.flags["stretch"].set(False)
+        self.flags["psf_hf"].set(True)
+        self.flags["kiegy"].set(True)
         self.flags["trial"].set(False)
         self.flags["sigma"].set(True)
         self.flags["linearize"].set(False)
@@ -368,6 +372,8 @@ class App(tk.Tk):
         if not f["distortion"]: a.append("--no-distortion")
         if not f["gain"]: a.append("--no-gain")
         if f["stretch"]: a.append("--stretch")
+        if not f.get("psf_hf", True): a.append("--no-psf-helyfuggo")
+        if not f.get("kiegy", True): a.append("--no-kiegyenlites")
         if not f.get("sigma", True): a.append("--no-sigma-clip")
         if f.get("linearize"): a += ["--linearize-gamma", "2.2"]
         if f.get("ecc_warm"): a.append("--ecc-warm")

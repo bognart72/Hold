@@ -273,6 +273,27 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.9 – kivilágosított, színegyensúlyozott kép (`_kiegyenlitett`)
+
+A telefonos felvétel gyakran túl sötét, és kék vagy rózsaszín árnyalatú (a telefon
+fehéregyensúlya az éjszakai égre áll be). Holdnál most mindig elkészül egy további kép is,
+`*_kiegyenlitett.tif` / `.png` néven. Az élesített képből indul, az eddigi kimeneteken nem változtat.
+1. **Fekete pont:** az égi háttér csatornánkénti mediánja levonódik, így az ég fekete lesz, nem kékes.
+2. **Színegyensúly:** a korong közepesen fényes pixelei alapján enyhén meleg szürkére áll be
+   (B:G:R = 0,93 : 1 : 1,05). A Hold valódi színe enyhén sárgás-barnás, a tökéletes szürke
+   hidegzöldesnek hatna. A sötét és a telített pixelek nem számítanak bele.
+3. **Fényesség:** a korong 99,8-as percentilise 0,92-re kerül, így van fej-tér és nincs beégés
+   (legfeljebb 6× erősítés). Ha a medián ezután is 0,30 alatt marad, egy középtónus-görbe emel rajta,
+   a csúcsfény érintetlen marad. A görbe a fénysűrűségre hat, a színarányok megmaradnak.
+
+| kép | korong-medián előtte → utána | színkorrekció (B, G, R) | beégett pixel |
+|---|---|---|---|
+| sötét, kékes referenciakép | 0,21 → 0,45 | erős kéklevonás | 0% |
+| `beegett.mp4` stack | 0,39 → 0,46 | enyhe | 0% |
+| `h001` stack | 0,50 → 0,61 | enyhe | 0% |
+
+Kikapcsolás: `--no-kiegyenlites`. Nap-módban nem készül (ott a `_nap_kiemelt` a megfelelő).
+
 ## v0.8.1 – gyorsítás, bitre azonos eredménnyel
 
 **Hová megy az idő** (`beegett.mp4`, 282 kocka 4K, i5-3570, 4 mag): globális illesztés ~25%
@@ -485,6 +506,7 @@ Példa: a mintavideóra 36 px-es AP-boxot, 13 px-es keresést, erős élesítés
 | `--mineral` | 4 | „mineral moon” (ásványi hold) színerősítés; Holdnál mindig készül (0 = mégse) |
 | `--deconv-strength` | 0.7 | a dekonvolúciós élesítés erőssége 0–1 |
 | `--no-psf-helyfuggo` | (helyfüggő) | egyetlen PSF a dekonvolúcióhoz a helyfüggő helyett |
+| `--no-kiegyenlites` | (készül) | ne készüljön `_kiegyenlitett` (kivilágosított, színegyensúlyozott) kép |
 
 ### Kromatikus aberráció
 
@@ -522,6 +544,7 @@ Holdnál mindig elkészül: `*_mineral.tif` és `*_mineral.png` (erősség: `--m
   - `*_stack`: az élesítetlen stack
   - `*_elesitett`: dekonvolúciós élesítéssel (Napnál és `--sharpen-mode wavelet` esetén waveletes)
   - `*_wavelet`: a régi wavelet-élesítéssel, összehasonlításhoz
+  - `*_kiegyenlitett`: kivilágosított, színegyensúlyozott kép (csak Holdnál)
   - `*_mineral`: ásványi hold (csak Holdnál)
 - `*_aps.jpg`: az alignment pointok a referencián. Zöld = megbízható, piros = gyakran sikertelen.
 - `*_flat.png`: a becsült vinyettálás.

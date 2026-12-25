@@ -99,3 +99,65 @@ def save16(path, img):
 
 def save8(path, img):
     cv2.imwrite(path, np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8))
+
+
+def _mtf(x, m):
+    """Középtónus-átviteli függvény (0->0, 1->1, m->0.5), monoton; m<0.5 világosít."""
+    return ((m - 1.0) * x) / ((2.0 * m - 1.0) * x - m)
+
+
+def tone_balance(img, mask, white=0.92, white_pct=99.8, mid_target=0.30, max_gain=6.0, wb=True,
+                 warm=(0.93, 1.0, 1.05)):
+    """Kivilágosítás + színegyensúly a kész képhez (külön kimenet, az eredetit nem módosítja).
+    1. fekete pont: az égi háttér csatornánkénti mediánja levonva (a kék/zöld égi fátyol eltűnik);
+    2. színegyensúly: a Hold közel semleges szürke - a korong közép-fényes pixeleinek csatorna-mediánjai
+       a zöldhöz igazítva, enyhén meleg célra (warm: B,G,R arány - a Hold valódi színe enyhén
+       sárgás-barnás, a tökéletes szürke hidegzöldesnek hat); a sötét és telített pixelek kimaradnak;
+    3. fényesség: a korong white_pct percentilise white-ra (fej-tér, nincs beégés), legfeljebb max_gain;
+       ha a korong mediánja még mindig mid_target alatt, középtónus-görbe emeli (a csúcsfény marad);
+       a görbe a fénysűrűségen hat, a színarányok megmaradnak.
+    Visszaad: (kép, info)."""
+    x = np.clip(img.astype(np.float32), 0, None)
+    color = x.ndim == 3
+    info = {}
+    m = mask if mask is not None and mask.any() else np.ones(x.shape[:2], bool)
+    bg = ~cv2.dilate(m.astype(np.uint8), np.ones((15, 15), np.uint8)).astype(bool)
+    if bg.sum() > 1000:
+        blk = np.median(x[bg], axis=0) if color else float(np.median(x[bg]))
+        x = np.clip(x - np.asarray(blk, np.float32), 0, None)
+        info["black"] = np.round(np.atleast_1d(blk), 4).tolist()
+    if color and wb:
+        L0 = x.mean(axis=2)
+        lv = L0[m]
+        lo, hi = np.percentile(lv, [30, 99])
+        sel = m & (L0 >= lo) & (L0 <= hi) & (x.max(axis=2) < 0.95)
+        if sel.sum() > 500:
+            med = np.median(x[sel], axis=0)
+            gains = med[1] * np.asarray(warm, np.float32) / np.maximum(med, 1e-6)
+            gains = np.clip(gains, 0.5, 2.0).astype(np.float32)
+            x = x * gains
+            info["wb_gains_bgr"] = np.round(gains, 3).tolist()
+    L = (0.0722 * x[..., 0] + 0.7152 * x[..., 1] + 0.2126 * x[..., 2]) if color else x
+    p = float(np.percentile(L[m], white_pct))
+    gain = float(np.clip(white / max(p, 1e-6), 0.2, max_gain))
+    Ln = L * gain
+    med = float(np.median(Ln[m]))
+    mm = None
+    if med < mid_target and med > 1e-4:
+        # m úgy, hogy _mtf(med, m) = mid_target
+        mm = med * (mid_target - 1.0) / (2.0 * med * mid_target - med - mid_target)
+        Lt = _mtf(np.clip(Ln, 0, 1), mm)
+        Lt = np.where(Ln > 1, Ln, Lt)
+    else:
+        Lt = Ln
+    info.update(gain=round(gain, 3), median_before=round(float(np.median(L[m])), 4),
+                median_after=round(float(np.median(Lt[m])), 4), mtf=None if mm is None else round(mm, 4))
+    if color:
+        r = Lt / np.maximum(L, 1e-6)
+        y = x * r[..., None]
+        # ha egy csatorna 1 fölé menne, a pixel arányosan visszaskálázva (színtartó)
+        mx = y.max(axis=2, keepdims=True)
+        y = np.where(mx > 1, y / np.maximum(mx, 1e-6), y)
+    else:
+        y = Lt
+    return soft_clip(np.clip(y, 0, None), 0.9), info

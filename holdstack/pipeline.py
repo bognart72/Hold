@@ -28,7 +28,7 @@ def src_is_color(src):
         return raw.ndim == 3 and raw.shape[2] >= 3 and not (
             np.array_equal(raw[..., 0], raw[..., 1]) and np.array_equal(raw[..., 1], raw[..., 2]))
     return False
-from .post import wavelet_sharpen, soft_clip, stretch, clipped_fraction, save16, save8, sun_enhance
+from .post import wavelet_sharpen, soft_clip, stretch, clipped_fraction, save16, save8, sun_enhance, tone_balance
 
 
 @dataclass
@@ -70,6 +70,7 @@ class Config:
     trial_frames: int = 80         # legfeljebb ennyi képkockán fut a kalibráció
     trial_tile: int = 1024         # a kalibrációs csempe mérete (px)
     processes: bool = True         # AP-mérés külön folyamatokban (GIL nélkül, valódi párhuzamosság)
+    kiegyenlites: bool = True      # külön _kiegyenlitett kép: kivilágosítás + színegyensúly (Hold)
     stretch: bool = False          # automatikus széthúzás (alapból KI: a fényesség = a bemenetével)
     sigma_clip: float = 2.5        # pixelenkénti kiugróérték-szűrés a stackben (0 = ki; mért alap: 2.5)
     linearize_gamma: float = 0.0   # gamma-linearizálás a feldolgozás elején, visszaalakítás a végén
@@ -972,6 +973,15 @@ def run(inp, outdir, cfg: Config = Config()):
     save8(os.path.join(outdir, f"{base}_elesitett.png"), sharp_img)
     save16(os.path.join(outdir, f"{base}_wavelet.tif"), wav_img)
     save8(os.path.join(outdir, f"{base}_wavelet.png"), wav_img)
+    tone = dict(enabled=False)
+    if cfg.kiegyenlites and not sun:
+        bal, tinfo = tone_balance(sharp_img, cm)
+        save16(os.path.join(outdir, f"{base}_kiegyenlitett.tif"), bal)
+        save8(os.path.join(outdir, f"{base}_kiegyenlitett.png"), bal)
+        tone = dict(enabled=True, **tinfo)
+        _log(f"kiegyenlített kép (_kiegyenlitett): fényesség x{tinfo['gain']:.2f}, korong-medián "
+             f"{tinfo['median_before']:.2f} -> {tinfo['median_after']:.2f}"
+             + (f", színegyensúly BGR {tinfo['wb_gains_bgr']}" if 'wb_gains_bgr' in tinfo else ""), t0)
     if cfg.mineral > 0 and lin.ndim == 3:
         mineral = colormod.mineral_moon(colormod.defringe(lin, max(cfg.defringe, 0.7)), cfg.mineral, cm,
                                         luminance=sharp_img)
@@ -1020,7 +1030,7 @@ def run(inp, outdir, cfg: Config = Config()):
         local_shift_px=dict(median=float(np.median(shmag)) if shmag.size else None,
                             p95=float(np.percentile(shmag, 95)) if shmag.size else None),
         flat={k: v for k, v in calib.items() if k != "gains"}, distortion=dinfo, brightness=bright,
-        trial_calibration=trial_info, ugras_kezeles=ugras_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo,
+        trial_calibration=trial_info, ugras_kezeles=ugras_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo, kiegyenlites=tone,
         dust={k: v for k, v in dust_info.items() if k != "speck_list"} | (
             {"specks_top": dust_info.get("speck_list", [])[:10]} if dust_info.get("enabled") else {}),
         chromatic_aberration=dict(per_frame=cainfo, residual_on_stack=ca2),

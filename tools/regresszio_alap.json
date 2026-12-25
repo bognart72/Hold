@@ -56,5 +56,20 @@
    "elesitett": "47ff1da0265449c7"
   },
   "mp": 288.4
+ },
+ "hold_gradiens": {
+  "mutatok": {
+   "detail_corr": 0.9197369712155471,
+   "crater_ratio_median": 0.9707268596017502,
+   "crater_ratio_min": 0.34579264926256015,
+   "photometric_rmse": 0.01431708037853241,
+   "false_spots": 0,
+   "registration_rms_px": 1.3892024485405747
+  },
+  "lenyomat": {
+   "stack": "43b4b77efcc870e9",
+   "elesitett": "e0b859615fa04e7b"
+  },
+  "mp": 118.5
  }
 }

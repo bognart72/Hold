@@ -6,6 +6,8 @@ Használat:
   python tools/regresszio.py --eset hold_alap hold_telitett   # csak a megadott esetek
   python tools/regresszio.py -- --no-sat-mask                 # extra holdstack-kapcsolók minden esetre
 
+A hold_gradiens esetben (szenzorhoz kötött, helyfüggő elmosódás) az ÉLESÍTETT kép kerül
+kiértékelésre - ez a helyfüggő PSF-es dekonvolúciót védi; a többi esetben a stack.
 Esetenként: szintetikus anyag készül (egyszer, utána gyorsítótárból), lefut a holdstack, a
 kiértékelő (tools/eval_moon.py, tools/eval_sun.py) méri a részlethűséget, a kráterkontrasztot /
 foltmélységet, a fotometriai hibát, a hamis foltokat és az illesztési maradékot. Az eredmény
@@ -39,6 +41,8 @@ ESETEK = {
                        gen_args=["--seed", "7", "--diam", "700", "--drift", "0.3", "--jump-at", "20",
                                  "--jump", "180,-100", "--swing", "30,5,900,0"],
                        run_args=["--target", "moon", "--half-box", "16", "--ugras-kezeles"], ert="moon"),
+    "hold_gradiens": dict(gen="make_moon_test.py", gen_args=["--seed", "7", "--blur-grad", "2.0"],
+                          run_args=["--target", "moon", "--half-box", "16"], ert="moon", kep="elesitett"),
     "nap": dict(gen="make_sun_test.py", gen_args=["--seed", "7", "--gran", "0.006", "--drift", "0.25"],
                 run_args=["--target", "sun"], ert="sun"),
 }
@@ -89,7 +93,7 @@ def eset_fut(nev, e, extra, kod=None, cimke=""):
     if rc != 0:
         raise RuntimeError(f"a holdstack hibával állt meg ({rc}), napló: {nev}_holdstack.log")
     base = os.path.basename(gen_dir)
-    stack = os.path.join(out, f"{base}_stack.tif")
+    stack = os.path.join(out, f"{base}_{e.get('kep', 'stack')}.tif")   # kiértékelt kép
     ev = "eval_moon.py" if e["ert"] == "moon" else "eval_sun.py"
     p = subprocess.run([sys.executable, os.path.join("tools", ev), stack, truth], cwd=GYOKER,
                        capture_output=True, text=True, encoding="utf-8",

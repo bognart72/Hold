@@ -104,23 +104,131 @@ def edge_sigma(L, cx, cy, R, ang, half=10.0):
     return float(s), len(al)
 
 
-def limb_psf_sigma(L, mask, n_max=720):
-    """Gauss-PSF szigma (px) a megvilágított perem profiljából (erf-illesztés); None, ha nem mérhető."""
+def _limb_geom(L, mask, n_max=720):
+    """A megvilágított perem köre és a perem-szögek; a sugár a medián profil legmeredekebb pontjára
+    igazítva (fényudvarnál a maszk határa kint lehet az égen). None, ha nincs mérhető perem."""
     f = fit_limb(mask)
     if f is None:
         return None
     cx, cy, R, P = f
-    ang = np.arctan2(P[:, 1] - cy, P[:, 0] - cx)
-    ang = np.sort(ang)[:: max(1, len(ang) // n_max)]
-    # a maszk határa fényudvarnál kint lehet az égen: a sugár a medián profil legmeredekebb pontjára
+    ang_all = np.sort(np.arctan2(P[:, 1] - cy, P[:, 0] - cx))
+    ang = ang_all[:: max(1, len(ang_all) // n_max)]
     rr = np.arange(-60, 60.1, 0.5)
     xs = (cx + (R + rr[None, :]) * np.cos(ang[:, None])).astype(np.float32)
     ys = (cy + (R + rr[None, :]) * np.sin(ang[:, None])).astype(np.float32)
     med = np.median(cv2.remap(L.astype(np.float32), xs, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT), 0)
     med = cv2.GaussianBlur(med[None, :].astype(np.float32), (0, 0), sigmaX=2.0, sigmaY=0.01)[0]
     R = R + float(rr[int(np.argmin(np.gradient(med)))])
+    return cx, cy, R, ang, ang_all
+
+
+def limb_psf_sigma(L, mask, n_max=720):
+    """Gauss-PSF szigma (px) a megvilágított perem profiljából (erf-illesztés); None, ha nem mérhető."""
+    g = _limb_geom(L, mask, n_max)
+    if g is None:
+        return None
+    cx, cy, R, ang, _ = g
     s, _ = edge_sigma(L, cx, cy, R, ang)
     return s if s is not None and 0.4 <= s <= 8 else None
+
+
+def limb_psf_map(L, mask, sector_deg=30, min_sectors=4, sat=0.97, rel=0.3):
+    """Helyfüggő PSF: szektoronkénti perem-szigma, szög szerint interpolálva, befelé a globálishoz tartva.
+
+    A ferde telefon elmosódása a látómezőben változik (mérve: h001-en a Hold vándorlásával együtt
+    vándorol, tehát szenzorhoz kötött). A megvilágított perem mindig csak a korong egyik felén van,
+    ezért nem illesztünk kivetíthető modellt (síkot): ahol nincs mérés, a globális szigma marad.
+    A térkép a globális szigma ±rel arányán belül marad.
+    Telített peremszektor kimarad (ott a lépcső laposabb teteje szélesebb szigmát mutatna).
+    Visszaad: (sigma_globális, térkép vagy None, info dict)."""
+    s0 = limb_psf_sigma(L, mask)
+    info = dict(sectors=[])
+    if s0 is None:
+        return None, None, info
+    g = _limb_geom(L, mask)
+    cx, cy, R, _, ang_all = g
+    span = np.degrees(ang_all[-1] - ang_all[0])
+    rows = []
+    for a0 in np.arange(-180, 180, sector_deg):
+        sel = ang_all[(ang_all >= np.radians(a0)) & (ang_all < np.radians(a0 + sector_deg))]
+        if len(sel) < 120:
+            continue
+        am = np.radians(a0 + sector_deg / 2)
+        rin = np.arange(2, 25)
+        yy = np.clip((cy + (R - rin) * np.sin(am)).astype(int), 0, L.shape[0] - 1)
+        xx = np.clip((cx + (R - rin) * np.cos(am)).astype(int), 0, L.shape[1] - 1)
+        if float(L[yy, xx].max()) >= sat:
+            continue
+        s, n = edge_sigma(L, cx, cy, R, sel[:: max(1, len(sel) // 240)])
+        if s is None or not 0.4 <= s <= 8:
+            continue
+        rows.append((s, np.cos(am), np.sin(am), n))
+        info["sectors"].append(dict(deg=float(a0 + sector_deg / 2), sigma=round(float(s), 3), n=int(n)))
+    info["span_deg"] = float(span)
+    if len(rows) < min_sectors:
+        info["msg"] = f"kevés mérhető peremszektor ({len(rows)}) — egyetlen PSF"
+        return s0, None, info
+    r = np.array(rows, float)
+    deg = np.degrees(np.arctan2(r[:, 2], r[:, 1]))
+    # kiugró szektor ellen: medián a szögben szomszédos (≤ 1,2 szektornyira lévő) mért szektorokkal
+    sm = r[:, 0].copy()
+    for i in range(len(r)):
+        d = np.abs((deg - deg[i] + 180) % 360 - 180)
+        nb = r[d <= 1.2 * sector_deg, 0]
+        if len(nb) >= 3:
+            sm[i] = float(np.median(nb))
+    info["sectors_smoothed"] = [round(float(v), 3) for v in sm]
+    # szög szerinti interpoláció a mért szektorok közt; ahol nincs mérés (terminátor, beégett perem),
+    # oda a globális szigma kerül; a korong belseje felé a sugárral arányosan a globálishoz tart.
+    # Lineáris (sík) PSF-mezőre ez pontos, és sehová sem vetít ki mért tartományon túli értéket.
+    H, W = L.shape
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    th = np.degrees(np.arctan2(yy - cy, xx - cx))
+    sa = 0.6 * sector_deg
+    num = np.zeros((H, W), np.float32)
+    den = np.full((H, W), 0.05, np.float32)                  # „álszektor” a globális értékkel
+    num += 0.05 * s0
+    for dg, v in zip(deg, sm):
+        d = np.abs((th - dg + 180) % 360 - 180)
+        wk = np.exp(-0.5 * (d / sa) ** 2).astype(np.float32)
+        num += wk * v
+        den += wk
+    rho = np.clip(np.hypot(xx - cx, yy - cy) / R, 0, 1)
+    m = (s0 + rho * (num / den - s0)).astype(np.float32)
+    # korlát a globális ±rel arányában: beégett terület melletti fényszivárgás (bloom) a peremet
+    # optikai hibánál jóval szélesebbnek mutathatja (beegett.mp4: 6,3 px a globális 3,1 mellett)
+    m = np.clip(m, (1 - rel) * s0, (1 + rel) * s0)
+    vals = m[mask.astype(bool)] if mask is not None and mask.any() else m.ravel()
+    info["range"] = [round(float(vals.min()), 3), round(float(vals.max()), 3)]
+    if float(vals.max() - vals.min()) < 0.15:
+        info["msg"] = "a PSF a korongon közel állandó — egyetlen PSF"
+        return s0, None, info
+    info["msg"] = f"helyfüggő PSF a korongon {float(vals.min()):.2f}–{float(vals.max()):.2f} px"
+    return s0, m, info
+
+
+def rl_deconv_sv(L, sig_map, iters=25, clip=1.6, step=0.2):
+    """Helyfüggő Richardson–Lucy: a PSF szigmája pixelenként sig_map. Modell (Nagy–O'Leary):
+    A·u = Σ_k w_k·(G_k ∗ u), a w_k a szigma-szintek közti lineáris súlyok (egységbontás);
+    adjungált: Aᵀ·v = Σ_k G_k ∗ (w_k·v). Csillapítás mint rl_deconv-ban."""
+    from .sunpost import rl_deconv as _rl
+    smin, smax = float(sig_map.min()), float(sig_map.max())
+    if smax - smin < 1e-3:
+        return _rl(L, smin, iters, clip)
+    K = max(2, int(np.ceil((smax - smin) / step)) + 1)
+    lv = np.linspace(smin, smax, K)
+    pos = (sig_map - smin) / (smax - smin) * (K - 1)
+    ws = [np.clip(1.0 - np.abs(pos - k), 0, 1).astype(np.float32) for k in range(K)]
+    act = [k for k in range(K) if ws[k].max() > 0]
+    L = np.clip(L.astype(np.float32), 1e-5, None)
+    norm = sum(cv2.GaussianBlur(ws[k], (0, 0), lv[k]) for k in act)
+    norm = np.maximum(norm, 1e-3)
+    u = L.copy()
+    for _ in range(iters):
+        est = sum(ws[k] * cv2.GaussianBlur(u, (0, 0), lv[k]) for k in act)
+        ratio = np.clip(L / np.maximum(est, 1e-5), 1 / clip, clip)
+        u = u * (sum(cv2.GaussianBlur(ws[k] * ratio, (0, 0), lv[k]) for k in act) / norm)
+    return u
 
 
 # ---------------------------------------------------------------------------------- élesítés
@@ -170,13 +278,19 @@ def clamp_halo(out, ref, m, r=2):
     return y
 
 
-def sharpen_L(L, p, psf=None, sel=None, rl_cache=None, mask=None):
-    """Fényesség-csatorna élesítése a p paraméterkészlettel (lásd DEFAULT)."""
+def sharpen_L(L, p, psf=None, sel=None, rl_cache=None, mask=None, psf_map=None):
+    """Fényesség-csatorna élesítése a p paraméterkészlettel (lásd DEFAULT).
+    psf_map: helyfüggő PSF-szigma térkép (L alakú); ha van, a dekonvolúció ezzel fut, a perem-sávok
+    (sötét-kivezetés, haló-fék) a globális psf-et használják."""
     base = L
     if p.get("rl_iters", 0) and psf:
-        key = (p["rl_iters"], p.get("rl_frac", 0.9))
+        key = (p["rl_iters"], p.get("rl_frac", 0.9), psf_map is not None)
         if rl_cache is not None and key in rl_cache:
             base = rl_cache[key]
+        elif psf_map is not None:
+            base = rl_deconv_sv(np.clip(L, 0, None) + 1e-4, psf_map * key[1], key[0]) - 1e-4
+            if rl_cache is not None:
+                rl_cache[key] = base
         else:
             base = rl_deconv(np.clip(L, 0, None) + 1e-4, psf * key[1], key[0]) - 1e-4
             if rl_cache is not None:
@@ -226,12 +340,12 @@ AUTO = dict(rl_iters=30, rl_frac=0.8, gain=0.0, shape=0.5, k=0.0, clamp=None, da
             strength=0.7, hi_cap=0.02)
 
 
-def apply(img, p, psf=None, mask=None):
+def apply(img, p, psf=None, mask=None, psf_map=None):
     """Színes/fekete-fehér kép élesítése; a színarány marad. A bemenet lineáris [0,1]."""
     im = img.astype(np.float32)
     L = lum(im)
     sel = _sel(mask, L)
-    Ls = sharpen_L(L, p, psf, sel, mask=mask)
+    Ls = sharpen_L(L, p, psf, sel, mask=mask, psf_map=psf_map)
     if im.ndim == 2:
         return Ls
     ratio = (np.maximum(Ls, 0) + 1e-4) / (L + 1e-4)

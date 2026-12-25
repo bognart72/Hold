@@ -273,6 +273,46 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.8 – helyfüggő élesítés (ferde telefon)
+
+A telefon nincs az optikai tengelyben, ezért az elmosódás a látómezőben **helyről helyre változik**.
+A dekonvolúció eddig egyetlen PSF-fel dolgozott: a jobb részeket túlélesítette (szemcsésedés),
+a rosszabbakat alulélesítette.
+
+**Mérés, hogy valódi-e (h001.mp4):** a perem szektoronként (30°) mért elmosódása 1,7–3,2 px.
+A videó alatt a Hold kb. 250 px-t vándorolt lefelé a szenzoron: a felső perem szigmája közben
+állandó maradt (1,6–1,8), a képszél felé kerülő alsó peremé 2,3–2,9-ről 3,2–4,3 px-re nőtt.
+Az elmosódás tehát **a szenzorhoz kötött**, optikai, nem a holdfelszíné.
+
+**Hogyan működik**
+- A perem-PSF szektoronként mérve (erf-illesztés); a telített peremszektor kimarad, kiugró
+  szektor ellen szomszédos szektorok mediánja.
+- PSF-térkép: a perem mentén szög szerint interpolálva, a korong közepe felé a globális értékhez
+  tartva. A megvilágított perem mindig csak a korong egyik felén van, ezért **nincs kivetítés**:
+  ahol nincs mérés (terminátor, beégett perem), ott a globális szigma marad. A térkép a globális
+  szigma ±30%-án belül marad (beégett terület melletti fényszivárgás ennél szélesebbnek
+  mutathatja a peremet: `beegett.mp4`-en 6,3 px a globális 3,1 mellett).
+- Helyfüggő Richardson–Lucy (Nagy–O'Leary-modell: szigma-szintek, pixelenkénti súlyokkal).
+- Ha a térkép a korongon közel állandó (< 0,15 px eltérés), az eredmény **bitre azonos** az
+  egy PSF-es élesítéssel. Kikapcsolás: `--no-psf-helyfuggo`. Ára: kb. +15 s.
+
+**Eredmények**
+
+| anyag | egy PSF | helyfüggő |
+|---|---|---|
+| modell (ismert helyfüggő elmosás 1,2→3,0 px), részlethűség | 0,947 | **0,975** |
+| szintetikus Hold, szenzorhoz kötött többlet-elmosás (`--blur-grad 2`), részlethűség | 0,9174 | **0,9197** |
+| ugyanott: legrosszabb kráter kontrasztja | 0,288 | **0,346** |
+| szintetikus Hold, egyenletes PSF (3 eset) | – | bitre azonos |
+| h001: a perem maradék elmosódásának szórása szektorok közt | 0,60 px | **0,48 px** |
+| h001: az éles oldal túlélesítése (maradék szigma, kisebb = túlélesebb) | 0,96 px | 1,15 px |
+| h001: beégett pixel (> 0,95) | 0,0040% | 0,0038% |
+
+Eszközök: `tools/psf_terkep.py` (a perem-PSF szögfüggése egy stacken), `tools/bench_psf_map.py`
+(egy vagy helyfüggő PSF ugyanabból a stackből), `tools/make_moon_test.py --blur-grad`
+(szenzorhoz kötött helyfüggő elmosás), a regressziós tesztben új eset: `hold_gradiens`
+(itt az élesített kép kerül kiértékelésre).
+
 ## v0.7 – robusztusabb stack, ugráskezelés, regressziós teszt
 
 Ez a változat összegyűjti a v0.6.1 óta készült, eddig fel nem töltött munkát (Hoshi 1–4. lépése és
@@ -406,6 +446,7 @@ Példa: a mintavideóra 36 px-es AP-boxot, 13 px-es keresést, erős élesítés
 | `--defringe` | 0.5 | színszegély-csillapítás erőssége az élesített képen (0–1) |
 | `--mineral` | 4 | „mineral moon” (ásványi hold) színerősítés; Holdnál mindig készül (0 = mégse) |
 | `--deconv-strength` | 0.7 | a dekonvolúciós élesítés erőssége 0–1 |
+| `--no-psf-helyfuggo` | (helyfüggő) | egyetlen PSF a dekonvolúcióhoz a helyfüggő helyett |
 
 ### Kromatikus aberráció
 

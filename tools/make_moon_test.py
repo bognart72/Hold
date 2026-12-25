@@ -66,6 +66,9 @@ def main():
                     help="ettől a kockától a Hold hirtelen elugrik (meglökött távcső); alap: nincs ugrás")
     ap.add_argument("--jump", type=str, default="300,-180",
                     help="az ugrás mértéke dx,dy px-ben (alap: 300,-180)")
+    ap.add_argument("--blur-grad", type=float, default=0.0,
+                    help="szenzorhoz kötött, helyfüggő többlet-elmosódás: a kép tetején 0, az alján "
+                         "ennyi px Gauss-szigma (ferde telefon optikája; alap: 0 = nincs)")
     ap.add_argument("--swing", type=str, default=None,
                     help="kilengés: kezdo,db,dx,dy – ennyi kockára a Hold ekkora eltolással "
                          "kilendül (akár a képből is), utána visszatér; alap: nincs")
@@ -296,6 +299,18 @@ def main():
                                      cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT,
                                      borderValue=0)
         img = cv2.GaussianBlur(img, (0, 0), blur)
+        if a.blur_grad > 0:
+            # többlet-szigma a sor szerint lineárisan 0 → blur_grad; szintenkénti elmosás és
+            # sorsúlyos lineáris keverés (szintköz 0,25 px)
+            ext = a.blur_grad * (np.arange(H, dtype=np.float32) / (H - 1))
+            lv = np.linspace(0.0, a.blur_grad, max(2, int(np.ceil(a.blur_grad / 0.25)) + 1))
+            pos = np.interp(ext, lv, np.arange(len(lv)))
+            mix = np.zeros_like(img)
+            for j, sg in enumerate(lv):
+                wj = np.clip(1.0 - np.abs(pos - j), 0, 1)[:, None, None]
+                if wj.max() > 0:
+                    mix += wj * (img if sg == 0 else cv2.GaussianBlur(img, (0, 0), float(sg)))
+            img = mix
         img = img * (vign * 0.92 * gain)[..., None]
         if k in outlier_kind:
             # kiugró kocka a lineáris fényben, zaj és gamma előtt (ahogy a valóságban)
@@ -353,6 +368,8 @@ def main():
         truth["outliers"] = {str(k): v for k, v in sorted(outlier_kind.items())}
     if a.exposure != 1.0:
         truth["exposure"] = a.exposure
+    if a.blur_grad > 0:
+        truth["blur_grad"] = a.blur_grad
     if a.jump_at is not None:
         truth["jump"] = dict(at=a.jump_at, dx=jump_dx, dy=jump_dy)
     if swing is not None:

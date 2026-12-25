@@ -56,6 +56,8 @@ class Config:
     defringe: float = 0.5          # színszegély-csillapítás erőssége az élesített képen (0 = ki)
     mineral: float = 4.0           # „mineral moon” színerősítés (Holdnál mindig készül; 0 = ki, tipikusan 3-6)
     deconv_strength: float = 0.7   # a dekonvolúciós élesítés erőssége (0-1; 0,7 a mért optimum, beégés nélkül)
+    psf_helyfuggo: bool = True     # helyfüggő PSF a dekonvolúcióhoz (szektoronkénti perem-szigma; ferde
+                                   # telefon; egyenletes PSF-nél bitre azonos az egy-PSF-es eredménnyel)
     sharpen: tuple = (2.0, 1.5, 1.2, 1.0)   # wavelet rétegerősségek (csak sharpen_mode="wavelet" esetén)
     sharpen_mode: str = "auto"     # "auto": dekonvolúció a peremből mért PSF-fel (Hold); "wavelet": régi kézi
     target: str = "moon"           # "moon" (Hold) vagy "sun" (Nap, fehér fényű napszűrővel)
@@ -902,11 +904,18 @@ def run(inp, outdir, cfg: Config = Config()):
     if cfg.sharpen_mode == "auto" and not sun:
         # Hold: Richardson–Lucy a megvilágított peremből mért PSF-fel (mérésekkel igazolt alapbeállítás);
         # a Napnál a teljes korong dekonvolúciója a granulációt rontotta, ott a _nap_reszlet dolgozik
-        psf = sharpmod.limb_psf_sigma(sharpmod.lum(lin), cm)
+        pmap, pinfo = None, None
+        if cfg.psf_helyfuggo:
+            psf, pmap, pinfo = sharpmod.limb_psf_map(sharpmod.lum(lin), cm)
+        else:
+            psf = sharpmod.limb_psf_sigma(sharpmod.lum(lin), cm)
         if psf is not None:
             sp = dict(sharpmod.AUTO, strength=float(np.clip(cfg.deconv_strength, 0, 1)))
-            sharp_lin = sharpmod.apply(dfr, sp, psf, cm)
+            sharp_lin = sharpmod.apply(dfr, sp, psf, cm, psf_map=pmap)
             sharpinfo = dict(mode="auto", psf_sigma=psf, params=sp)
+            if pinfo is not None:
+                sharpinfo["psf_map"] = pinfo
+                _log(f"élesítés: {pinfo.get('msg', '')}", t0)
             _log(f"élesítés: dekonvolúció, perem-PSF szigma {psf:.2f} px "
                  f"(RL {sp['rl_iters']} iteráció, erősség {sp['strength']:.0%}, csúcsfény-védelem)", t0)
         else:

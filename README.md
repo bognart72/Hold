@@ -324,6 +324,16 @@ egy AP-mező-javítás), és mindet szintetikus, ismert igazságú anyagon mérv
 - **Telítettségi maszk** (alap: be, `--no-sat-mask`, `--sat-level 0.98`): a beégett pixelek súlya
   2%-ra csökken (nem nullára, hogy erősen beégett anyagon se omoljon össze a súlyozás). Szintetikus
   beégett anyagon minden mutatóban jobb, normál anyagon semleges.
+  **Valódi beégett videón** (`tools/bench_satmask.py`, maszkkal / nélküle):
+  - `beegett.mp4` (a kockákon a korong medián 1%-a, legfeljebb 6%-a beégett): a korong egészén
+    azonos; egy perem melletti fényes területen (kb. 16 600 px), ahol a kockák egy része égett be,
+    a fényesség +1,5% (a beégett kockák alábecsült értéke nem húzza le), a részlet +1,8%, a
+    struktúra nélküli foltok aránya 39% → 31%.
+  - `beegett2.mp4` (első 20 s; legfeljebb 22% beégett): semleges (eltérés ≤ 0,02, a mutatók ±1%-on
+    belül).
+  - Tanulság: a maszk ott segít, ahol ugyanaz a terület csak a kockák **egy részén** égett be. Ami
+    minden kockán beégett, azt semmilyen stackelés nem hozza vissza – ott csak kisebb expozíció
+    (ISO / záridő) segít a felvételkor.
 - **Ugráskezelés** (alap: ki, `--ugras-kezeles`): meglökött távcső, nagy ugrás – a képben maradó
   ugrásnál a kockák megmaradnak, a kilengő (képből kicsúszó) kockák kiesnek.
   `--dominans-terulet` (ránagyított felszínrészlethez: csak a leggyakrabban mutatott terület marad,

@@ -273,6 +273,34 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.8.1 – gyorsítás, bitre azonos eredménnyel
+
+**Hová megy az idő** (`beegett.mp4`, 282 kocka 4K, i5-3570, 4 mag): globális illesztés ~25%
+(ebből szinte minden az ECC-finomítás, kockánként ~2,9 s egy szálon), két stack-menet és két
+finomított-referencia-menet (a sigma-clip miatt minden kocka kétszer), két AP-mérés, torzítás-mérés.
+A videó újradekódolása csak ~9%.
+
+**Mit gyorsítottunk:** minden menet minden kockáján a teljes 4K képen futott a korrekció
+(float-konverzió, flat, erősítés, fénysűrűség, telítettségi térkép), pedig a vetemítés ebből csak a
+Hold körüli területet olvassa.
+- A korrekció most csak azon a **forrás-téglalapon** fut, amelyből a vetemítés (és az AP-élességmérés)
+  ténylegesen olvas: az interpolációs szomszédokkal és a tükrözött perem (BORDER_REFLECT) indexeivel
+  együtt. A téglalapon kívül 0 marad, oda a vetemítés sosem olvas – így a homográfia és a térképek
+  változatlanok, az eredmény **bitre azonos**.
+- Az AP-mérő folyamatok kockánként csak a kivágást kapják meg, nem a teljes 25 MB-os 4K kockát.
+- uint8 → float egy lépésben (minden lehetséges uint8/uint16 értékre bitre azonos).
+
+**Eredmény**
+
+| | régi | új |
+|---|---|---|
+| `beegett.mp4` futásidő (egyedül futva) | 831 s | **628 s (−24%)** |
+| stack / élesített / wavelet / ásványi kép (SHA-256) | | **bitre azonos** |
+| regressziós teszt, mind az 5 eset | | **bitre azonos** |
+
+A globális illesztés ECC-je bitazonosan nem gyorsítható; az iterációszám csökkentése mérhetően
+rontott (v0.5), ezért marad.
+
 ## v0.8 – helyfüggő élesítés (ferde telefon)
 
 A telefon nincs az optikai tengelyben, ezért az elmosódás a látómezőben **helyről helyre változik**.

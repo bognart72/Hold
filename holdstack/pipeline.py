@@ -13,7 +13,7 @@ from dataclasses import dataclass, asdict, replace
 import numpy as np
 import cv2
 
-from .source import Source, to_float, luminance
+from .source import Source, to_float, luminance, correct_box
 from . import geometry as geo
 from . import flat as flatmod
 from . import ap as apmod
@@ -186,7 +186,7 @@ def _pmap(src, indices, fn, workers, depth=None, label=None):
             yield r
 
 
-def _ppmap(src, indices, ctx, nproc, label=None):
+def _ppmap(src, indices, ctx, nproc, label=None, prep=None):
     """Mint a _pmap, de külön FOLYAMATOKBAN (holdstack.worker.measure_frame): a GIL-kötött
     AP-mérés így valóban párhuzamos. A képkockákat a fő folyamat olvassa, sorrendben adja vissza."""
     from concurrent.futures import ProcessPoolExecutor
@@ -203,7 +203,8 @@ def _ppmap(src, indices, ctx, nproc, label=None):
             if label and (done % step == 0 or done == total):
                 print(f"[{time.time() - _T0[0]:7.1f}s]   {label}: {done}/{total}  PROGRESS {done}/{total}", flush=True)
         for i, raw in src.frames(indices):
-            q.append(ex.submit(worker.measure_frame, i, raw))
+            # prep: a fő folyamatban (pl. csak a szükséges kivágás átküldése)
+            q.append(ex.submit(worker.measure_frame, i, *(prep(i, raw) if prep else (raw,))))
             while len(q) > depth:
                 r = q.popleft().result(); tick()
                 yield r
@@ -432,6 +433,17 @@ def run(inp, outdir, cfg: Config = Config()):
             f = ca_holder[0].apply(f)
         return f
 
+    def corrected_box(i, raw, box, gray=False):
+        """Mint a corrected(), de csak a box forrás-téglalapon számol (gyorsítás: a vetemítés csak
+        onnan olvas); teljes képkocka méretű tömb, a téglalapon bitre azonos értékekkel, máshol 0."""
+        y0, y1, x0, x1 = box
+        g_ = gains.get(i)
+        f = correct_box(raw, box, inv_g, np.float32(math.exp(-g_)) if g_ else None,
+                        cfg.linearize_gamma, gray)
+        out = np.zeros((H, W) + f.shape[2:], np.float32)
+        out[y0:y1, x0:x1] = f
+        return out
+
     # ---- 3b. kromatikus aberráció: szenzorhoz kötött R/B eltolási mező ---------------------------
     cainfo = dict(enabled=False, msg="kikapcsolva")
     if cfg.ca and src_is_color(src):
@@ -466,8 +478,13 @@ def run(inp, outdir, cfg: Config = Config()):
         x0, y0 = cv["off"]
         return np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], np.float64)
 
-    def warp_gray(i, raw):
-        g = luminance(corrected(i, raw))
+    def warp_gray(i, raw, pts=None):
+        """Szürke, korrigált kocka vetemítése a vásznra. Csak a vetemítés (és a pts körüli
+        élességmérés) által olvasott forrás-téglalapon korrigál - bitre azonos, gyorsabb."""
+        box = distmod.warp_box(maps[i], cv["W"], cv["H"], cv["cg"], H, W)
+        if pts is not None:
+            box = distmod.box_union(box, distmod.pts_box(pts, cfg.half_box + 8, H, W))
+        g = corrected_box(i, raw, box, gray=True)
         return i, g, maps[i].warp(g, cv["W"], cv["H"], cv["cg"], cv2.INTER_LINEAR, -1.0)
 
     nref = min(len(cand), max(cfg.ref_min, int(math.ceil(cfg.ref_percent / 100 * len(cand)))))
@@ -502,11 +519,11 @@ def run(inp, outdir, cfg: Config = Config()):
         q = np.zeros((F, len(aps)), np.float32)
 
         def one(i, raw):
-            _, g, w = warp_gray(i, raw)
+            pts = maps[i].points(aps[:, ::-1].astype(np.float64))
+            _, g, w = warp_gray(i, raw, pts)
             valid = w >= 0
             wb = cv2.GaussianBlur(np.where(valid, w, 0).astype(np.float32), (0, 0), 1.0)
             s, o, _c = apmod.measure(wb, valid, refb, aps, cfg.half_box, cfg.search, cfg.min_corr)
-            pts = maps[i].points(aps[:, ::-1].astype(np.float64))
             return i, s, o, apmod.local_quality_at(g, pts, cfg.half_box,
                                                    sat_level=cfg.sat_level if cfg.sat_mask else None)
 
@@ -514,8 +531,16 @@ def run(inp, outdir, cfg: Config = Config()):
             ctx = dict(inv_g=inv_g, gains=gains, maps={i: maps[i] for i in frames}, W=cv["W"], H=cv["H"],
                        cg=cv["cg"], refb=refb, aps=aps, hb=cfg.half_box, search=cfg.search, min_corr=cfg.min_corr,
                        sat_level=cfg.sat_level if cfg.sat_mask else None,
-                       linearize_gamma=cfg.linearize_gamma)
-            it = _ppmap(src, frames, ctx, nproc, label)
+                       linearize_gamma=cfg.linearize_gamma, img_h=H, img_w=W)
+
+            def prep(i, raw):
+                pts = maps[i].points(aps[:, ::-1].astype(np.float64))
+                box = distmod.box_union(distmod.warp_box(maps[i], cv["W"], cv["H"], cv["cg"], H, W),
+                                        distmod.pts_box(pts, cfg.half_box + 8, H, W))
+                y0, y1, x0, x1 = box
+                return np.ascontiguousarray(raw[y0:y1, x0:x1]), box
+
+            it = _ppmap(src, frames, ctx, nproc, label, prep=prep)
         else:
             it = _pmap(src, frames, one, workers, label=label)
         for i, s, o, qq in it:
@@ -748,8 +773,6 @@ def run(inp, outdir, cfg: Config = Config()):
 
         def one(i, raw):
             k = cand_pos[i]
-            f = corrected(i, raw)
-            img = f if color else luminance(f)
             # minden leképezés a durva rácson (eltolási mező + homográfia + torzítás [+ CA]), majd felskálázás
             xs = scg.xc + field.shift(sh[k, :, 1], ok[k])
             ys = scg.yc + field.shift(sh[k, :, 0], ok[k])
@@ -766,15 +789,24 @@ def run(inp, outdir, cfg: Config = Config()):
                 mx = cv2.resize(mx, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
                 my = cv2.resize(my, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
                 wm = cv2.resize(wm, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
+            # a színcsatornák (CA) saját leképezései előre, hogy a korrekció csak az összes leképezés
+            # által olvasott forrás-téglalapon fusson (tükrözött peremmel; bitre azonos, gyorsabb)
+            chmaps = {}
             if caf is not None:
-                out = np.empty((OH2, OW2, 3), np.float32)
-                out[..., colormod.G] = cv2.remap(img[..., colormod.G], mx, my, interp, borderMode=cv2.BORDER_REFLECT)
                 for c in (colormod.R, colormod.B):
                     dxc, dyc = caf.shift_at(c, mxc, myc)
                     cx, cy = scg.up_map(mxc + dxc, myc + dyc)
                     if scale != 1.0:
                         cx = cv2.resize(cx, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
                         cy = cv2.resize(cy, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
+                    chmaps[c] = (cx, cy)
+            box = distmod.src_box([(mx, my)] + list(chmaps.values()), H, W, pad=3, reflect=True)
+            img = corrected_box(i, raw, box, gray=not color)
+            if caf is not None:
+                out = np.empty((OH2, OW2, 3), np.float32)
+                out[..., colormod.G] = cv2.remap(img[..., colormod.G], mx, my, interp, borderMode=cv2.BORDER_REFLECT)
+                for c in (colormod.R, colormod.B):
+                    cx, cy = chmaps[c]
                     out[..., c] = cv2.remap(img[..., c], cx, cy, interp, borderMode=cv2.BORDER_REFLECT)
             else:
                 out = cv2.remap(img, mx, my, interp, borderMode=cv2.BORDER_REFLECT)
@@ -783,8 +815,11 @@ def run(inp, outdir, cfg: Config = Config()):
                 # telítettségi súly: a nyers kocka közel telített pixelei lágyan
                 # (sat_level-0.03 .. sat_level sávban) elveszítik a súlyukat
                 rscale = 1.0 / (65535.0 if raw.dtype == np.uint16 else 255.0)
-                rmax = (raw.max(axis=2) if raw.ndim == 3 else raw).astype(np.float32) * rscale
-                smap = np.clip((rmax - (cfg.sat_level - 0.03)) / 0.03, 0, 1).astype(np.float32)
+                y0b, y1b, x0b, x1b = box
+                rc = raw[y0b:y1b, x0b:x1b]
+                rmax = (rc.max(axis=2) if rc.ndim == 3 else rc).astype(np.float32) * rscale
+                smap = np.zeros((H, W), np.float32)
+                smap[y0b:y1b, x0b:x1b] = np.clip((rmax - (cfg.sat_level - 0.03)) / 0.03, 0, 1)
                 sw_ = cv2.remap(smap, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
                 # 2% súlypadló: ahol minden kocka telített, a stack nem omlik össze
                 wm = wm * (1.0 - 0.98 * sw_)

@@ -11,12 +11,34 @@ IMG_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 
 
 def to_float(raw):
-    """Nyers képkocka (uint8/uint16 BGR) -> float32 [0,1]."""
+    """Nyers képkocka (uint8/uint16 BGR) -> float32 [0,1].
+    Egy lépésben (konverzió + szorzás); bitre azonos a raw.astype(float32) * (1/255) alakkal
+    (minden uint8/uint16 értékre ellenőrizve), de nem foglal közbülső tömböt."""
     if raw.dtype == np.uint8:
-        return raw.astype(np.float32) * (1.0 / 255.0)
+        return np.multiply(raw, np.float32(1.0 / 255.0), dtype=np.float32)
     if raw.dtype == np.uint16:
-        return raw.astype(np.float32) * (1.0 / 65535.0)
+        return np.multiply(raw, np.float32(1.0 / 65535.0), dtype=np.float32)
     return raw.astype(np.float32)
+
+
+def correct_box(raw, box, inv_g=None, gain=None, gamma=0.0, gray=False, raw_is_crop=False):
+    """Flat + erősítés (+ fénysűrűség) csak a box = (y0, y1, x0, x1) forrás-téglalapon; a teljes
+    képkocka méretű kimenet többi része 0 (a vetemítés oda nem olvas). Pixelenként ugyanaz a
+    számítás, mint a teljes képen: az eredmény a téglalapon bitre azonos.
+    raw_is_crop: a raw már maga a kivágás (a mérő folyamatok csak ezt kapják meg)."""
+    y0, y1, x0, x1 = box
+    full_h, full_w = (inv_g.shape if inv_g is not None else (None, None))
+    r = raw if raw_is_crop else raw[y0:y1, x0:x1]
+    f = to_float(r)
+    if gamma:
+        f = np.clip(f, 0, None) ** np.float32(gamma)
+    if inv_g is not None:
+        f *= inv_g[y0:y1, x0:x1, None] if f.ndim == 3 else inv_g[y0:y1, x0:x1]
+    if gain is not None:
+        f *= gain
+    if gray:
+        f = luminance(f)
+    return f
 
 
 def luminance(f):

@@ -188,6 +188,70 @@ class FrameMap:
         return cv2.remap(img, mx, my, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=border)
 
 
+def _span(vmin, vmax, n, pad, reflect):
+    """A [vmin, vmax] koordinátákból interpolációval (köbös: floor-1..floor+2) olvasott pixelindexek
+    félig nyitott tartománya [lo, hi) a 0..n-1 képen; reflect=True esetén a BORDER_REFLECT
+    tükrözött indexeit is lefedi. Ésszerűtlen (képen messze túli) tartománynál a teljes kép."""
+    if not (np.isfinite(vmin) and np.isfinite(vmax)):
+        return 0, n
+    lo_i, hi_i = int(np.floor(vmin)) - pad, int(np.floor(vmax)) + pad
+    if lo_i < -n or hi_i > 2 * n - 1:
+        return 0, n
+    lo, hi = max(lo_i, 0), min(hi_i, n - 1)
+    if reflect:
+        if lo_i < 0:
+            hi = max(hi, min(n - 1, -lo_i - 1))
+        if hi_i > n - 1:
+            lo = min(lo, max(0, 2 * n - hi_i - 1))
+    if hi < lo:
+        return 0, 0
+    return lo, hi + 1
+
+
+def src_box(maps_xy, img_h, img_w, pad=3, reflect=False):
+    """Forrás-téglalap (y0, y1, x0, x1): a leképezések (mx, my párok listája) által olvasott pixelek.
+    A téglalapon kívüli pixeleket a vetemítés nem olvassa, ezért a korrekciót elég ezen elvégezni
+    (az eredmény bitre azonos a teljes képkockán végzettel)."""
+    xmin = min(float(np.min(m[0])) for m in maps_xy); xmax = max(float(np.max(m[0])) for m in maps_xy)
+    ymin = min(float(np.min(m[1])) for m in maps_xy); ymax = max(float(np.max(m[1])) for m in maps_xy)
+    x0, x1 = _span(xmin, xmax, img_w, pad, reflect)
+    y0, y1 = _span(ymin, ymax, img_h, pad, reflect)
+    return y0, y1, x0, x1
+
+
+def box_union(a, b):
+    if a[1] <= a[0] or a[3] <= a[2]:
+        return b
+    if b[1] <= b[0] or b[3] <= b[2]:
+        return a
+    return min(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3])
+
+
+def warp_box(fm, W, H, coarse, img_h, img_w, pad=3):
+    """A FrameMap.warp (W x H kimenet) által olvasott forrás-téglalap. Torzítás nélkül a homográfia
+    a kimeneti téglalapot négyszögbe viszi, ennek befoglalója a sarkokból adódik; torzítással a durva
+    rács leképezéséből (a felskálázott térkép a durva értékek konvex kombinációja)."""
+    if fm.dist is None:
+        c = np.array([[[0, 0], [W - 1, 0], [0, H - 1], [W - 1, H - 1]]], np.float64)
+        h = fm.G
+        z = h[2, 0] * c[0, :, 0] + h[2, 1] * c[0, :, 1] + h[2, 2]
+        if np.any(z <= 1e-9) or not np.all(np.isfinite(z)):
+            return 0, img_h, 0, img_w
+        p = cv2.perspectiveTransform(c, h)[0]
+        return src_box([(p[:, 0], p[:, 1])], img_h, img_w, pad)
+    mx, my = fm.map_xy(coarse.xc, coarse.yc)
+    return src_box([(mx, my)], img_h, img_w, pad)
+
+
+def pts_box(pts, pad, img_h, img_w):
+    """A pontok körüli (±pad) téglalap, a local_quality_at kerekítésével azonosan."""
+    if len(pts) == 0:
+        return 0, 0, 0, 0
+    x0 = int(max(0, np.floor(pts[:, 0].min()) - pad)); x1 = int(min(img_w, np.ceil(pts[:, 0].max()) + pad))
+    y0 = int(max(0, np.floor(pts[:, 1].min()) - pad)); y1 = int(min(img_h, np.ceil(pts[:, 1].max()) + pad))
+    return y0, max(y0, y1), x0, max(x0, x1)
+
+
 class CoarseGrid:
     """Durva rács a kimeneti vásznon: a (j+0.5)*f-0.5 pixelközéppontok, ami pontosan megfelel a
     cv2.resize(INTER_LINEAR) felskálázásnak. A homográfia, a torzítás és az AP-eltolási mező is

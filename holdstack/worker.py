@@ -7,7 +7,7 @@ közös adatokat (referencia, AP-k, flat, leképezések), utána képkockánkén
 import numpy as np
 import cv2
 
-from .source import to_float, luminance
+from .source import to_float, luminance, correct_box
 from . import ap as apmod
 
 _C = {}
@@ -25,17 +25,26 @@ def init(ctx):
             break
 
 
-def measure_frame(i, raw):
+def measure_frame(i, raw, box=None):
+    """box esetén a raw csak a forrás-téglalap kivágása (a fő folyamat számolja: a vetemítés és az
+    élességmérés csak onnan olvas) - kevesebb adatátvitel és számítás, bitre azonos eredmény."""
     c = _C
-    f = to_float(raw)
-    if c.get("linearize_gamma"):
-        f = np.clip(f, 0, None) ** np.float32(c["linearize_gamma"])
-    if c["inv_g"] is not None:
-        f *= c["inv_g"][..., None]
     g_ = c["gains"].get(i)
-    if g_:
-        f *= np.float32(np.exp(-g_))
-    g = luminance(f)
+    if box is not None:
+        y0, y1, x0, x1 = box
+        gc = correct_box(raw, box, c["inv_g"], np.float32(np.exp(-g_)) if g_ else None,
+                         c.get("linearize_gamma"), gray=True, raw_is_crop=True)
+        g = np.zeros((c["img_h"], c["img_w"]), np.float32)
+        g[y0:y1, x0:x1] = gc
+    else:
+        f = to_float(raw)
+        if c.get("linearize_gamma"):
+            f = np.clip(f, 0, None) ** np.float32(c["linearize_gamma"])
+        if c["inv_g"] is not None:
+            f *= c["inv_g"][..., None]
+        if g_:
+            f *= np.float32(np.exp(-g_))
+        g = luminance(f)
     fm = c["maps"][i]
     w = fm.warp(g, c["W"], c["H"], c["cg"], cv2.INTER_LINEAR, -1.0)
     valid = w >= 0

@@ -20,6 +20,7 @@ from . import ap as apmod
 from . import distortion as distmod
 from . import color as colormod
 from . import sharpen as sharpmod
+from . import ugras as ugrasmod
 
 
 def src_is_color(src):
@@ -68,8 +69,82 @@ class Config:
     trial_tile: int = 1024         # a kalibrációs csempe mérete (px)
     processes: bool = True         # AP-mérés külön folyamatokban (GIL nélkül, valódi párhuzamosság)
     stretch: bool = False          # automatikus széthúzás (alapból KI: a fényesség = a bemenetével)
+    sigma_clip: float = 2.5        # pixelenkénti kiugróérték-szűrés a stackben (0 = ki; mért alap: 2.5)
+    linearize_gamma: float = 0.0   # gamma-linearizálás a feldolgozás elején, visszaalakítás a végén
+                                   # (0 = ki; 2.2 = tipikus telefon/JPEG gamma)
+    ecc_warm: bool = False         # globális illesztés: előző kocka homográfiája kezdőértéknek (Hold)
+    drizzle: float = 1.0           # finomabb rácsra stackelés (1 = ki; 1.5 vagy 2 = drizzle-skála)
+    drizzle_pixfrac: float = 0.7   # drizzle cseppméret a natív pixelhez képest (0 = nincs lábnyom-simítás)
+    sat_mask: bool = True          # telített pixelek lesúlyozása (súlypadlóval; 4. lépés: alapértelmezett,
+                                   # normál anyagon semleges, telítetten mérhetően jobb; --no-sat-mask kikapcsolja)
+    ugras_kezeles: bool = False    # ugró/kilengő kockák kezelése: kilengők eldobása, domináns terület
+    ref_point: tuple = None        # kijelölt referencia pont (x,y) a legjobb kockán; bekapcsolja az ugráskezelést
+    klaszter_sugar: float = 0.0    # domináns terület / referencia-ROI sugara px-ben (0 = képszélesség negyede)
+    dominans_terulet: bool = False # ránagyított részlet: csak a domináns terület klasztere marad
+                                   # (bekapcsolja az ugráskezelést; referencia ponttal nem kell)
+    sat_level: float = 0.98        # telítettségi küszöb a nyers értékskálán (0-1)
     knee: float = 0.85             # lágy csúcsfény-levágás kezdete az élesített képen
     workers: int = 0
+
+    def __post_init__(self):
+        """Paraméter-ellenőrzés: hibás értékre azonnal, érthető magyar hibát ad,
+        ne a feldolgozás közepén derüljön ki."""
+        def hiba(mezo, ertek, szabaly):
+            raise ValueError(f"Hibás beállítás: {mezo} = {ertek!r} ({szabaly}).")
+        def tartomany(mezo, ertek, lo, hi, lo_zart=True, hi_zart=True):
+            ok_lo = ertek >= lo if lo_zart else ertek > lo
+            ok_hi = ertek <= hi if hi_zart else ertek < hi
+            if not (ok_lo and ok_hi):
+                hiba(mezo, ertek, f"megengedett: {'[' if lo_zart else '('}{lo}, {hi}{']' if hi_zart else ')'}")
+        tartomany("ds (elemzési kicsinyítés)", self.ds, 1, 16)
+        tartomany("candidate_percent", self.candidate_percent, 0, 100, lo_zart=False)
+        tartomany("stack_percent", self.stack_percent, 0, 100, lo_zart=False)
+        tartomany("ref_percent", self.ref_percent, 0, 100, lo_zart=False)
+        tartomany("min_frames", self.min_frames, 1, 100000)
+        tartomany("ref_min", self.ref_min, 1, 100000)
+        tartomany("half_box (AP-box félszélesség)", self.half_box, 4, 512)
+        tartomany("step (AP-rácsosztás)", self.step, 0, 4096)
+        tartomany("search (lokális keresési sugár)", self.search, 1, 512)
+        tartomany("min_corr", self.min_corr, 0, 1)
+        tartomany("struct_rel", self.struct_rel, 0, 10)
+        tartomany("flat_deg", self.flat_deg, 0, 6)
+        tartomany("dist_deg (torzításpolinom foka)", self.dist_deg, 2, 4)
+        tartomany("dist_frames", self.dist_frames, 3, 100000)
+        tartomany("ca_frames", self.ca_frames, 1, 100000)
+        tartomany("defringe", self.defringe, 0, 1)
+        tartomany("mineral", self.mineral, 0, 100)
+        tartomany("deconv_strength", self.deconv_strength, 0, 1)
+        tartomany("facula_gain", self.facula_gain, 0, 100)
+        tartomany("trial_frames", self.trial_frames, 1, 100000)
+        tartomany("trial_tile", self.trial_tile, 64, 100000)
+        tartomany("knee", self.knee, 0, 1)
+        tartomany("workers", self.workers, 0, 1024)
+        tartomany("sigma_clip", self.sigma_clip, 0, 20)
+        tartomany("linearize_gamma", self.linearize_gamma, 0, 4)
+        tartomany("drizzle", self.drizzle, 1, 3)
+        tartomany("drizzle_pixfrac", self.drizzle_pixfrac, 0, 1.5)
+        tartomany("sat_level", self.sat_level, 0.5, 1)
+        tartomany("klaszter_sugar", self.klaszter_sugar, 0, 100000)
+        if self.ref_point is not None:
+            try:
+                rx, ry = (float(v) for v in self.ref_point)
+            except (TypeError, ValueError):
+                hiba("ref_point", self.ref_point, "(x, y) koordinátapár kell, pl. (600, 550)")
+            self.ref_point = (rx, ry)
+            self.ugras_kezeles = True
+        if self.dominans_terulet:
+            self.ugras_kezeles = True
+        if self.target not in ("moon", "sun"):
+            hiba("target", self.target, "megengedett: 'moon' vagy 'sun'")
+        if self.sharpen_mode not in ("auto", "wavelet"):
+            hiba("sharpen_mode", self.sharpen_mode, "megengedett: 'auto' vagy 'wavelet'")
+        try:
+            sh = tuple(float(x) for x in self.sharpen)
+        except (TypeError, ValueError):
+            hiba("sharpen", self.sharpen, "számokból álló sorozat kell, pl. (2.0, 1.5, 1.2, 1.0)")
+        if not sh or any(not (0 < x <= 100) for x in sh):
+            hiba("sharpen", self.sharpen, "minden rétegerősség 0-nál nagyobb és legfeljebb 100 lehet")
+        self.sharpen = sh
 
 
 def _r4(x):
@@ -139,9 +214,15 @@ def run(inp, outdir, cfg: Config = Config()):
     t0 = time.time()
     _T0[0] = t0
     cfg = replace(cfg)  # a kalibráció módosíthatja; a hívó példánya érintetlen marad
+    if not os.path.exists(inp):
+        raise ValueError(f"A bemenet nem található: {inp}")
     os.makedirs(outdir, exist_ok=True)
     workers = cfg.workers or max(1, min(6, (os.cpu_count() or 2) - 1))
     nproc = cfg.workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    # OpenCV-szálkorlát a fő folyamatban is: a párhuzamosság a szál-/folyamatpool szintjén van,
+    # az OpenCV saját szálai csak túliratkoznák a magokat. Kevés worker mellett 2 szál még segít
+    # az egyszálú szakaszokban (pl. ECC, remap), sok worker mellett 1 a helyes.
+    cv2.setNumThreads(2 if workers <= 2 else 1)
     src = Source(inp)
     H, W = src.shape
     ds = cfg.ds
@@ -165,7 +246,7 @@ def run(inp, outdir, cfg: Config = Config()):
         if sun and m.any():
             m = geo.circle_mask(m)
         if not m.any():
-            return i, s.astype(np.float16), m, 0.0, 0.0, None
+            return i, s.astype(np.float16), m, 0.0, 0.0, None, None
         ys, xs = np.nonzero(m)
         hs_, ws_ = m.shape
         sy0, sy1 = max(0, ys.min() - 3), min(hs_, ys.max() + 4)
@@ -188,12 +269,12 @@ def run(inp, outdir, cfg: Config = Config()):
             q = (q, geo.limb_sharpness(g, band))
             # napfoltok helye (a globális illesztés ezekre igazít), teljes képkocka-koordinátában
             spots = [(x + x0, y + y0, a, d) for x, y, a, d in geo.find_spots(g, mfull)]
-            return i, s.astype(np.float16), m, q, sat, spots
-        return i, s.astype(np.float16), m, q, sat, None
+            return i, s.astype(np.float16), m, q, sat, spots, (float(xs.mean() * ds), float(ys.mean() * ds))
+        return i, s.astype(np.float16), m, q, sat, None, (float(xs.mean() * ds), float(ys.mean() * ds))
 
-    smalls, masks, sharp, satin, spots = {}, {}, {}, {}, {}
-    for i, s, m, q, st, sp in _pmap(src, None, analyse, workers, label="elemzés"):
-        smalls[i], masks[i], sharp[i], satin[i], spots[i] = s, m, q, st, sp
+    smalls, masks, sharp, satin, spots, pos = {}, {}, {}, {}, {}, {}
+    for i, s, m, q, st, sp, ps in _pmap(src, None, analyse, workers, label="elemzés"):
+        smalls[i], masks[i], sharp[i], satin[i], spots[i], pos[i] = s, m, q, st, sp, ps
     n = len(sharp)
     if sun:
         # Nap: felszíni részlet × perem-élesség, mindkettő a mediánjára normálva (mértani közép)
@@ -202,13 +283,45 @@ def run(inp, outdir, cfg: Config = Config()):
         md, ml = np.median(det[det > 0]) if (det > 0).any() else 1, np.median(lim[lim > 0]) if (lim > 0).any() else 1
         for i in range(n):
             sharp[i] = float(np.sqrt(max(det[i] / md, 0) * max(lim[i] / ml, 0)))
+    sharp_raw = {i: (sharp[i][0] if isinstance(sharp[i], tuple) else sharp[i]) for i in range(n)}
+    if n < 3:
+        raise ValueError(f"Túl kevés képkocka a bemeneten ({n} db); legalább 3 kell a stackeléshez.")
+    if not any(m.any() for m in masks.values()):
+        raise ValueError("Egyik képkockán sem található a célpont (üres maszk). "
+                         "Ellenőrizd a bemenetet és a célpont-beállítást (--target).")
+    if not any((q[0] if isinstance(q, tuple) else q) > 0 for q in sharp.values()):
+        raise ValueError("Egyik képkockán sem mérhető élesség (a célpont túl kicsi vagy teljesen "
+                         "egyenletes/sötét). Ellenőrizd a bemenetet.")
     ts = src.timestamps or list(range(n))
     names = src.names()[:n]
     _log(f"elemzés kész: {n} kocka ({'Nap' if sun else 'Hold'}); beégett pixelek a bemeneten: "
          f"medián {np.median(list(satin.values())) * 100:.3f}%, max {max(satin.values()) * 100:.3f}%", t0)
 
-    order = sorted(sharp, key=lambda i: -sharp[i])
-    ncand = n if n <= 60 else max(cfg.min_frames * 2, int(math.ceil(cfg.candidate_percent / 100 * n)))
+    # ---- 1b. ugráskezelés (kapcsolható): kilengő kockák eldobása, domináns terület ----
+    ugras_info = None
+    eligible = list(range(n))
+    if cfg.ugras_kezeles:
+        kp = np.array([pos[i] if pos.get(i) is not None else (np.nan, np.nan)
+                       for i in range(n)], float)
+        # korongsugár a maszkterületek mediánjából (kicsinyített maszk -> teljes felbontás)
+        terulet = np.array([masks[i].sum() for i in range(n)], float)
+        sugar = float(np.sqrt(np.median(terulet[terulet > 0]) / np.pi) * ds) if (terulet > 0).any() else W / 4
+        legjobb = max(range(n), key=lambda i: sharp[i] if pos.get(i) is not None else -1)
+        v = ugrasmod.valogatas(kp, (W, H), sugar,
+                               ref_pont=cfg.ref_point,
+                               ref_kozeppont=pos.get(legjobb),
+                               klaszter_sugar=cfg.klaszter_sugar or None,
+                               dominans=cfg.dominans_terulet, teruletek=terulet)
+        ugras_info = {k: val for k, val in v.items() if k != "info"}
+        _log(v["info"], t0)
+        eligible = v["megtartott"]
+        if len(eligible) < max(3, cfg.min_frames):
+            raise ValueError(f"Az ugráskezelés után csak {len(eligible)} kocka maradna "
+                             f"(legalább {max(3, cfg.min_frames)} kell). Ellenőrizd a referencia "
+                             "pontot és a klasztersugarat, vagy kapcsold ki az ugráskezelést "
+                             "(--no-ugras-kezeles).")
+    order = sorted(eligible, key=lambda i: -sharp[i])
+    ncand = len(eligible) if len(eligible) <= 60 else max(cfg.min_frames * 2, int(math.ceil(cfg.candidate_percent / 100 * len(eligible))))
     cand = sorted(order[:ncand])
     ref_i = order[0]
 
@@ -217,20 +330,60 @@ def run(inp, outdir, cfg: Config = Config()):
     ref_kp, ref_desc = geo.reference_features(ref_small, masks[ref_i])
     Hs_small, ecc, meth = {}, {}, {}
 
-    def align(i):
+    def align(i, h_init=None):
         if i == ref_i:
             return i, np.eye(3), 1.0, "ref"
         h, c, m = geo.align_one(ref_small, masks[ref_i], ref_kp, ref_desc, smalls[i].astype(np.float32), masks[i],
-                                sun=sun, spots_ref=spots.get(ref_i), spots_frm=spots.get(i), ds=ds)
+                                sun=sun, spots_ref=spots.get(ref_i), spots_frm=spots.get(i), ds=ds,
+                                h_init=h_init)
         return i, h, c, m
 
-    with ThreadPoolExecutor(workers) as ex:
-        stepa = max(1, len(cand) // 10)
-        for k, (i, h, c, m) in enumerate(ex.map(align, cand), 1):
-            Hs_small[i], ecc[i], meth[i] = h, c, m
-            if k % stepa == 0 or k == len(cand):
-                print(f"[{time.time() - t0:7.1f}s]   globális illesztés: {k}/{len(cand)}  PROGRESS {k}/{len(cand)}",
-                      flush=True)
+    stepa = max(1, len(cand) // 10)
+    done_align = [0]
+
+    def record(res):
+        i, h, c, m = res
+        Hs_small[i], ecc[i], meth[i] = h, c, m
+        done_align[0] += 1
+        k = done_align[0]
+        if k % stepa == 0 or k == len(cand):
+            print(f"[{time.time() - t0:7.1f}s]   globális illesztés: {k}/{len(cand)}  PROGRESS {k}/{len(cand)}",
+                  flush=True)
+
+    if cfg.ecc_warm and not sun and len(cand) >= 8:
+        # Időbeli kezdőérték: a jelöltek időrendben, workers számú összefüggő
+        # szakaszban, párhuzamosan; szakaszon belül az előző kocka homográfiája
+        # (drift-predikcióval) a következő kezdőértéke, így az AKAZE-lépés és az
+        # ECC-iterációk nagy része kimarad. A szakasz első kockája a szokásos úton megy.
+        nchunk = max(1, min(workers, len(cand) // 4))
+        bounds = np.linspace(0, len(cand), nchunk + 1).round().astype(int)
+        chunks = [cand[bounds[j]:bounds[j + 1]] for j in range(nchunk) if bounds[j + 1] > bounds[j]]
+
+        def align_chunk(chunk):
+            out = []
+            prev = prev2 = None
+            prev_i = prev2_i = None
+            for i in chunk:
+                h_init = None
+                if prev is not None:
+                    h_init = prev
+                    if prev2 is not None and prev_i - prev2_i > 0 and i - prev_i > 0:
+                        # lineáris drift-predikció az időközök arányában
+                        h_init = prev + (prev - prev2) * ((i - prev_i) / (prev_i - prev2_i))
+                res = align(i, h_init)
+                out.append(res)
+                prev2, prev2_i = prev, prev_i
+                prev, prev_i = res[1], i
+            return out
+
+        with ThreadPoolExecutor(workers) as ex:
+            for out in ex.map(align_chunk, chunks):
+                for res in out:
+                    record(res)
+    else:
+        with ThreadPoolExecutor(workers) as ex:
+            for res in ex.map(align, cand):
+                record(res)
     nweak = sum(1 for i in cand if not (meth[i].endswith(("+ecc", "+ecc_t")) or meth[i].startswith("sun_spots"))
                 and i != ref_i)
     if sun:
@@ -267,6 +420,8 @@ def run(inp, outdir, cfg: Config = Config()):
         """Flat + erősítés. A CA-korrekciót a stack a remap-be olvasztva végzi (ca=False);
         ca=True csak külön kérésre, teljes képre."""
         f = to_float(raw)
+        if cfg.linearize_gamma:
+            f = np.clip(f, 0, None) ** np.float32(cfg.linearize_gamma)
         if inv_g is not None:
             f *= inv_g[..., None]
         if gains.get(i):
@@ -327,7 +482,7 @@ def run(inp, outdir, cfg: Config = Config()):
         rm = maps[ref_i].warp(ref_mask_d, OW, OH, cv["cg"], cv2.INTER_NEAREST, 0.0) > 0.5
         rm &= cnt >= max(1, nref // 2)
         aps, struct, step = apmod.make_grid(ref, geo.erode(rm, ap_erode), cfg.half_box, cfg.step, min_cover=ap_cover,
-                                            struct_rel=cfg.struct_rel)
+                                            struct_rel=cfg.struct_rel, fill_gaps=not sun)
         return ref, rm, aps, step
 
     def full_mask(m):
@@ -350,11 +505,14 @@ def run(inp, outdir, cfg: Config = Config()):
             wb = cv2.GaussianBlur(np.where(valid, w, 0).astype(np.float32), (0, 0), 1.0)
             s, o, _c = apmod.measure(wb, valid, refb, aps, cfg.half_box, cfg.search, cfg.min_corr)
             pts = maps[i].points(aps[:, ::-1].astype(np.float64))
-            return i, s, o, apmod.local_quality_at(g, pts, cfg.half_box)
+            return i, s, o, apmod.local_quality_at(g, pts, cfg.half_box,
+                                                   sat_level=cfg.sat_level if cfg.sat_mask else None)
 
         if cfg.processes and len(frames) >= 20 and nproc > 1:
             ctx = dict(inv_g=inv_g, gains=gains, maps={i: maps[i] for i in frames}, W=cv["W"], H=cv["H"],
-                       cg=cv["cg"], refb=refb, aps=aps, hb=cfg.half_box, search=cfg.search, min_corr=cfg.min_corr)
+                       cg=cv["cg"], refb=refb, aps=aps, hb=cfg.half_box, search=cfg.search, min_corr=cfg.min_corr,
+                       sat_level=cfg.sat_level if cfg.sat_mask else None,
+                       linearize_gamma=cfg.linearize_gamma)
             it = _ppmap(src, frames, ctx, nproc, label)
         else:
             it = _pmap(src, frames, one, workers, label=label)
@@ -365,6 +523,12 @@ def run(inp, outdir, cfg: Config = Config()):
 
     # ---- 4. kezdeti referencia és AP-rács (torzított térben) -----------------------------------
     ref0, ref_mask, aps, step = build_reference()
+    if not ref_mask.any():
+        raise ValueError("A referencia-maszk üres: a célpont nem található megbízhatóan. "
+                         "Ellenőrizd a bemenetet és a célpont-beállítást (--target).")
+    if len(aps) == 0:
+        raise ValueError("Nem helyezhető el egyetlen illesztési pont (AP) sem: a célpont túl kicsi "
+                         "vagy túl egyenletes. Próbálj kisebb --half-box értéket.")
     # ROI: a Hold befoglaló téglalapja + tartalék (keresés, AP-box, torzítás-korrekció)
     ys_, xs_ = np.nonzero(ref_mask)
     margin = 2 * (cfg.search + cfg.half_box) + 120
@@ -526,7 +690,7 @@ def run(inp, outdir, cfg: Config = Config()):
             if best["half_box"] != cfg.half_box:
                 cfg.half_box = best["half_box"]
                 aps, _s, step = apmod.make_grid(ref0, geo.erode(ref_mask, ap_erode), cfg.half_box, cfg.step, min_cover=ap_cover,
-                                                struct_rel=cfg.struct_rel)
+                                                struct_rel=cfg.struct_rel, fill_gaps=not sun)
             cfg.stack_percent = best["percent"]
         else:
             _log("kalibráció: nem volt értékelhető próba, marad a kiinduló beállítás", t0)
@@ -544,8 +708,10 @@ def run(inp, outdir, cfg: Config = Config()):
     # Kockánként ismert a perem (körillesztés), így egy sima, sugárirányú korrekció a kocka peremét a
     # referencia peremére húzza; a súly a középpont felé ρ^6 szerint elhalványul (a foltoknál elhanyagolható).
     limb = None
+    limb_ref = None
     if sun:
         rp = geo.disc_params(ref_mask)
+        limb_ref = rp
         if rp is not None:
             crx, cry, Rr = rp
             limb = {}
@@ -561,8 +727,6 @@ def run(inp, outdir, cfg: Config = Config()):
             _log(f"Nap: peremillesztés – a perem eltérése a foltokhoz igazított kockákon: medián "
                  f"{np.median(dev):.1f} px, max {np.max(dev):.1f} px", t0)
 
-    limb_ref = geo.disc_params(ref_mask) if limb is not None else None
-
     def limb_shift(i, x, y):
         crx, cry, Rr = limb_ref
         ckx, cky, Rk = limb[i]
@@ -573,10 +737,11 @@ def run(inp, outdir, cfg: Config = Config()):
         return dx * w, dy * w
 
     # ---- 6. stack (warp-mező) -----------------------------------------------------------------------
-    def stack(sh, ok, wap, wglob, color, interp=cv2.INTER_CUBIC, label="stack"):
+    def stack(sh, ok, wap, wglob, color, interp=cv2.INTER_CUBIC, label="stack", scale=1.0):
         need = [i for i in cand if wap[cand_pos[i]].max() > 0 or wglob[cand_pos[i]] > 0]
         ch = 3 if color else 1
-        num = np.zeros((OH, OW, ch), np.float32); den = np.zeros((OH, OW), np.float32)
+        OW2, OH2 = int(round(OW * scale)), int(round(OH * scale))
+        num = np.zeros((OH2, OW2, ch), np.float32); den = np.zeros((OH2, OW2), np.float32)
         caf = ca_holder[0] if color else None
 
         def one(i, raw):
@@ -592,23 +757,77 @@ def run(inp, outdir, cfg: Config = Config()):
             mxc, myc = maps[i].map_xy(xs, ys)
             mx, my = scg.up_map(mxc, myc)
             wm = field.up(field.weight(wap[k], wglob[k]))
+            if scale != 1.0:
+                # drizzle: a leképezést finomabb rácsra mintavételezzük, és minden
+                # kockát közvetlenül az eredetiből, a saját szubpixel-eltolásával
+                # képezünk le (shift-and-add); a csepp-lábnyom enyhe simítása lent.
+                mx = cv2.resize(mx, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
+                my = cv2.resize(my, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
+                wm = cv2.resize(wm, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
             if caf is not None:
-                out = np.empty((OH, OW, 3), np.float32)
+                out = np.empty((OH2, OW2, 3), np.float32)
                 out[..., colormod.G] = cv2.remap(img[..., colormod.G], mx, my, interp, borderMode=cv2.BORDER_REFLECT)
                 for c in (colormod.R, colormod.B):
                     dxc, dyc = caf.shift_at(c, mxc, myc)
                     cx, cy = scg.up_map(mxc + dxc, myc + dyc)
+                    if scale != 1.0:
+                        cx = cv2.resize(cx, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
+                        cy = cv2.resize(cy, (OW2, OH2), interpolation=cv2.INTER_LINEAR)
                     out[..., c] = cv2.remap(img[..., c], cx, cy, interp, borderMode=cv2.BORDER_REFLECT)
             else:
                 out = cv2.remap(img, mx, my, interp, borderMode=cv2.BORDER_REFLECT)
             wm = wm * ((mx >= 0) & (mx <= W - 1) & (my >= 0) & (my <= H - 1))
+            if cfg.sat_mask:
+                # telítettségi súly: a nyers kocka közel telített pixelei lágyan
+                # (sat_level-0.03 .. sat_level sávban) elveszítik a súlyukat
+                rscale = 1.0 / (65535.0 if raw.dtype == np.uint16 else 255.0)
+                rmax = (raw.max(axis=2) if raw.ndim == 3 else raw).astype(np.float32) * rscale
+                smap = np.clip((rmax - (cfg.sat_level - 0.03)) / 0.03, 0, 1).astype(np.float32)
+                sw_ = cv2.remap(smap, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+                # 2% súlypadló: ahol minden kocka telített, a stack nem omlik össze
+                wm = wm * (1.0 - 0.98 * sw_)
+            if scale != 1.0 and cfg.drizzle_pixfrac:
+                # csepp-lábnyom: pixfrac natív pixel széles egyenletes lábnyom
+                # Gauss-közelítése (szórás = szélesség/sqrt(12), kimeneti px-ben)
+                sig = cfg.drizzle_pixfrac * scale / np.sqrt(12.0)
+                out = cv2.GaussianBlur(out, (0, 0), sig)
             return wm.astype(np.float32), out
 
+        clip = cfg.sigma_clip
+        mean = sigma = None
+        if clip:
+            # 1. menet: súlyozott átlag és szórás a fénysűrűségen, pixelenként.
+            # A kiugró kocka (felhő, madár, sáv) eltérése ehhez mérhető a 2. menetben.
+            s1 = np.zeros((OH2, OW2), np.float64); s2 = np.zeros((OH2, OW2), np.float64)
+            sw = np.zeros((OH2, OW2), np.float64); sw2 = np.zeros((OH2, OW2), np.float64)
+            for wm, out in _pmap(src, need, one, max(1, min(workers, 4)), depth=2, label=label + " (sigma 1/2)"):
+                lum = luminance(out).astype(np.float64)
+                s1 += wm * lum; s2 += wm * lum * lum; sw += wm; sw2 += wm.astype(np.float64) ** 2
+            mean = s1 / np.maximum(sw, 1e-9)
+            var = np.maximum(s2 / np.maximum(sw, 1e-9) - mean ** 2, 0)
+            # effektív kockaszám: kevés hozzájárulónál a szórás nem megbízható, ott nem vágunk.
+            # A szórás alsó korlátja a zajszint nagyságrendje, hogy egyenletes területen
+            # ne a zajt vágjuk (az a részletet is elvinné).
+            neff = sw ** 2 / np.maximum(sw2, 1e-9)
+            sigma = np.where(neff >= 4, np.maximum(np.sqrt(var), 0.01), np.inf)
+            del s1, s2, sw, sw2, var, neff
+        clipped_w = 0.0; total_w = 0.0
         for wm, out in _pmap(src, need, one, max(1, min(workers, 4)), depth=2, label=label):
             if out.ndim == 2:
                 out = out[..., None]
+            if clip:
+                dev = np.abs(luminance(out[..., 0] if not color else out) - mean)
+                bad = dev > clip * sigma
+                if bad.any():
+                    clipped_w += float(wm[bad].sum()); total_w += float(wm.sum())
+                    wm = np.where(bad, 0, wm).astype(np.float32)
+                else:
+                    total_w += float(wm.sum())
             num += wm[..., None] * out
             den += wm
+        if clip:
+            _log(f"sigma-clip ({label}): a súly {clipped_w / max(total_w, 1e-9) * 100:.2f}%-a esett ki "
+                 f"({clip:g}σ)", t0)
         res = num / np.maximum(den, 1e-6)[..., None]
         return (res if color else res[..., 0]), den, len(need)
 
@@ -647,25 +866,33 @@ def run(inp, outdir, cfg: Config = Config()):
 
     wsel = apmod.soft_select(q, ok, cfg.stack_percent, cfg.min_frames)
     wglob = apmod.soft_select_global(gscore, cfg.stack_percent, cfg.min_frames)
-    result, den, nused = stack(sh, ok, wsel, wglob, color=True)
-    _log(f"stack kész: {nused} kocka járult hozzá", t0)
+    result, den, nused = stack(sh, ok, wsel, wglob, color=True, scale=cfg.drizzle)
+    _log(f"stack kész: {nused} kocka járult hozzá"
+         + (f" (drizzle {cfg.drizzle:g}x, pixfrac {cfg.drizzle_pixfrac:g})" if cfg.drizzle != 1.0 else ""), t0)
+    if cfg.linearize_gamma:
+        result = np.clip(result, 0, None) ** np.float32(1.0 / cfg.linearize_gamma)
 
     # ---- 7. kivágás, fényesség, mentés, jelentés -------------------------------------------------
-    ys, xs = np.nonzero(ref_mask)
-    pad = 60
-    y0, y1 = max(0, ys.min() - pad), min(OH, ys.max() + pad)
-    x0, x1 = max(0, xs.min() - pad), min(OW, xs.max() + pad)
+    ref_mask_out = ref_mask if cfg.drizzle == 1.0 else cv2.resize(
+        ref_mask.astype(np.uint8), (result.shape[1], result.shape[0]),
+        interpolation=cv2.INTER_NEAREST).astype(bool)
+    ys, xs = np.nonzero(ref_mask_out)
+    pad = int(round(60 * cfg.drizzle))
+    y0, y1 = max(0, ys.min() - pad), min(result.shape[0], ys.max() + pad)
+    x0, x1 = max(0, xs.min() - pad), min(result.shape[1], xs.max() + pad)
     # maradék CA + légköri diszperzió a kész stacken (kimeneti koordinátákban, lineáris mező)
     ca2 = dict(enabled=False, msg="kikapcsolva")
     if cfg.ca and result.ndim == 3:
-        s2 = colormod.measure(np.clip(result, 0, None), geo.erode(ref_mask, 30), step=56)
-        f2, ca2 = colormod.CAField.fit(s2, OW, OH, deg=1, min_pts=30)
+        s2 = colormod.measure(np.clip(result, 0, None),
+                              geo.erode(ref_mask_out, int(round(30 * cfg.drizzle))),
+                              step=int(round(56 * cfg.drizzle)))
+        f2, ca2 = colormod.CAField.fit(s2, result.shape[1], result.shape[0], deg=1, min_pts=30)
         if f2 is not None and max(ca2["R"]["max_shift_px"], ca2["B"]["max_shift_px"]) > 0.05:
             result = f2.apply(result)
             _log(f"maradék színhiba a stacken: R {ca2['R']['mean_shift_px']:.2f} px, "
                  f"B {ca2['B']['mean_shift_px']:.2f} px — korrigálva", t0)
     crop = np.clip(result[y0:y1, x0:x1], 0, None)
-    cm = ref_mask[y0:y1, x0:x1]
+    cm = ref_mask_out[y0:y1, x0:x1]
     # A fényesség a bemenetével azonos (súlyozott átlag); széthúzás csak kérésre, fej-térrel.
     lin = stretch(crop, cm) if cfg.stretch else crop
     lin = np.clip(lin, 0, 1)
@@ -749,17 +976,20 @@ def run(inp, outdir, cfg: Config = Config()):
         local_shift_px=dict(median=float(np.median(shmag)) if shmag.size else None,
                             p95=float(np.percentile(shmag, 95)) if shmag.size else None),
         flat={k: v for k, v in calib.items() if k != "gains"}, distortion=dinfo, brightness=bright,
-        trial_calibration=trial_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo,
+        trial_calibration=trial_info, ugras_kezeles=ugras_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo,
         dust={k: v for k, v in dust_info.items() if k != "speck_list"} | (
             {"specks_top": dust_info.get("speck_list", [])[:10]} if dust_info.get("enabled") else {}),
         chromatic_aberration=dict(per_frame=cainfo, residual_on_stack=ca2),
         frames_detail=[dict(name=names[i], t=float(ts[i]) if i < len(ts) else None, sharp=sharp[i],
+                            sharp_raw=sharp_raw.get(i), pos=pos.get(i),
                             saturated=satin[i], candidate=i in cand_pos, ecc=ecc.get(i), method=meth.get(i),
                             gain=gains.get(i), global_weight=float(wglob[cand_pos[i]]) if i in cand_pos else 0.0,
                             ap_weight_mean=float(wsel[cand_pos[i]].mean()) if i in cand_pos else 0.0)
                        for i in range(n)],
         roi=[cv["off"][0], cv["off"][1], OW, OH],
-        crop=[int(x0) + cv["off"][0], int(y0) + cv["off"][1], int(x1) + cv["off"][0], int(y1) + cv["off"][1]],
+        crop=[int(x0 / cfg.drizzle) + cv["off"][0], int(y0 / cfg.drizzle) + cv["off"][1],
+              int(x1 / cfg.drizzle) + cv["off"][0], int(y1 / cfg.drizzle) + cv["off"][1]],
+        output_scale=cfg.drizzle,
         seconds=time.time() - t0)
     with open(os.path.join(outdir, f"{base}_report.json"), "w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=1, default=float)

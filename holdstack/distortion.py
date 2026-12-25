@@ -15,7 +15,11 @@ látszanak, ebből válik becsülhetővé a torzítás.
 """
 import numpy as np
 import cv2
+from scipy import ndimage
 from scipy.optimize import least_squares
+
+
+_CLIP = 1.5   # a normált koordináták korlátja a polinom kiértékelésekor
 
 
 def _terms(deg):
@@ -31,6 +35,10 @@ class Distortion:
         self.s = max(W, H) / 2.0
         self.terms = _terms(deg)
         self._dmap = None
+        self._w = None          # lecsengetési súlytérkép (set_support); None: nincs lecsengetés
+        self._wP = self._wstep = 0
+        self.margin = 0.0
+        self.support = None
 
     def __getstate__(self):
         # a nagy, újraszámolható D-táblázat ne utazzon a folyamatok között
@@ -39,13 +47,44 @@ class Distortion:
         return st
 
     def _delta(self, x, y):
-        a = (x - self.cx) / self.s
-        b = (y - self.cy) / self.s
+        # A szenzoron kívüli (extrapolált) tartományban a polinom nem mérésen alapul, és a D fixpontos
+        # iterációja ott szétfuthatna (túlcsordulás). A normált koordinátákat ezért korlátozzuk: a
+        # szenzoron és a dense_D 6%-os peremén belül (|a|,|b| <= ~1,1) semmi sem változik.
+        a = np.clip((x - self.cx) / self.s, -_CLIP, _CLIP)
+        b = np.clip((y - self.cy) / self.s, -_CLIP, _CLIP)
         dx = np.zeros_like(a); dy = np.zeros_like(a)
         for (i, j), cx_, cy_ in zip(self.terms, self.coef[0], self.coef[1]):
             m = a ** i * b ** j
             dx += cx_ * m; dy += cy_ * m
-        return dx * self.s, dy * self.s
+        k = self.s
+        if self._w is not None:
+            k = self.s * self._weight(x, y)
+        return dx * k, dy * k
+
+    # --- a mért területen kívüli lecsengetés -------------------------------------------------------
+    def set_support(self, pts, margin=0.15, step=16):
+        """A korrekció csak a mérési pontok konvex burkában teljes; azon kívül a burok szélétől
+        számított margin*s távolságon sima (smoothstep) átmenettel nullára cseng le. A burkon belül
+        a súly 1, tehát az illesztett modell ott változatlan; kívül a polinom nem mérésen alapul."""
+        pts = np.asarray(pts, np.float64).reshape(-1, 2)
+        self.margin = float(margin) * self.s
+        P = int(np.ceil(self.margin)) + 2 * step
+        gw = (self.W + 2 * P) // step + 2
+        gh = (self.H + 2 * P) // step + 2
+        hull = cv2.convexHull(((pts + P) / step).astype(np.float32))
+        mask = np.zeros((gh, gw), np.uint8)
+        cv2.fillConvexPoly(mask, np.round(hull).astype(np.int32), 1)
+        dt = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5) * step
+        t = np.clip(dt / self.margin, 0.0, 1.0)
+        self._w = (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
+        self._wP, self._wstep = P, step
+        self.support = (hull[:, 0, :] * step - P).tolist()
+        return self
+
+    def _weight(self, x, y):
+        gx = (np.asarray(x, np.float64) + self._wP) / self._wstep
+        gy = (np.asarray(y, np.float64) + self._wP) / self._wstep
+        return ndimage.map_coordinates(self._w, [gy, gx], order=1, mode="nearest")
 
     def U(self, pts):
         dx, dy = self._delta(pts[:, 0], pts[:, 1])
@@ -84,7 +123,8 @@ class Distortion:
         return float(np.hypot(dx, dy).max())
 
     def to_dict(self):
-        return dict(deg=self.deg, coef=self.coef.tolist(), max_shift_px=self.max_shift())
+        return dict(deg=self.deg, coef=self.coef.tolist(), max_shift_px=self.max_shift(),
+                    fade_margin_px=self.margin, support_hull=self.support)
 
 
 class FrameMap:
@@ -174,9 +214,11 @@ def calibrate(corr, W, H, deg=3, ridge=1e-4, max_pts=600, seed=0):
     Visszaad: (Distortion | None, info dict)."""
     rng = np.random.default_rng(seed)
     data = []
+    allpts = []
     for xr, xk in corr:
         if len(xr) < 30:
             continue
+        allpts += [np.asarray(xr, np.float64), np.asarray(xk, np.float64)]   # a burokhoz a teljes mérés
         if len(xr) > max_pts:
             sel = rng.choice(len(xr), max_pts, replace=False)
             xr, xk = xr[sel], xk[sel]
@@ -205,7 +247,7 @@ def calibrate(corr, W, H, deg=3, ridge=1e-4, max_pts=600, seed=0):
     r1 = resid(sol.x)[:-2 * M]
     rms = lambda r: float(np.sqrt(np.mean(r ** 2)))
     med = lambda r: float(np.median(np.hypot(r[0::2], r[1::2])))
-    dist = Distortion(sol.x, deg, W, H)
+    dist = Distortion(sol.x, deg, W, H).set_support(np.vstack(allpts))
     info = dict(enabled=True, frames=len(data), points=int(sum(len(d[0]) for d in data)),
                 rms_before=rms(r0), rms_after=rms(r1), median_before=med(r0), median_after=med(r1),
                 **dist.to_dict(), msg="ok")

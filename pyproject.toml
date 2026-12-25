@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holdstack"
+version = "0.7.0"
+description = "Hold- és Nap-stackelő mobiltelefonos okulárfelvételekhez (lucky imaging, multi-AP, önkalibráló flat/torzítás)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24,<3",
+    # Az OpenCV 5.x-ben megszűnt az AKAZE (cv2.AKAZE_create), amit a globális illesztés használ.
+    "opencv-python>=4.8,<5",
+    "scipy>=1.10,<2",
+    "pillow>=10,<14",
+]
+
+[project.optional-dependencies]
+headless = ["opencv-python-headless>=4.8,<5"]
+
+[project.scripts]
+holdstack = "holdstack.__main__:main"
+
+[tool.setuptools]
+packages = ["holdstack"]

@@ -115,13 +115,23 @@ class App(tk.Tk):
                 ("ca", "Kromatikus aberráció korrekció", True),
                 ("deconv", "Dekonvolúciós élesítés (PSF a Hold pereméből)", True),
                 ("gain", "Képkockánkénti fényesség-kiegyenlítés", True),
+                ("sigma", "Kiugró kockák szűrése a stackben (sigma-clip 2,5σ)", True),
+                ("linearize", "Gamma-linearizálás (2,2; kísérleti, alapból ki)", False),
+                ("ecc_warm", "Gyorsabb globális illesztés (időbeli kezdőérték; kísérleti)", False),
+                ("drizzle", "Drizzle 1,5× finomabb rácsra (kísérleti, alapból ki)", False),
+                ("sat_mask", "Telítettségi maszk a súlyokban (alapból be)", True),
+                ("ugras", "Ugró/kilengő kockák kezelése (meglökött távcső)", False),
+                ("dominans", "Ránagyított részlet: domináns terület válogatása", False),
                 ("trial", "Próbafuttatásos kalibráció a futás elején", False),
                 ("stretch", "Automatikus széthúzás (alapból ki – beéghet)", False)], start=11):
             v = tk.BooleanVar(value=default)
             ttk.Checkbutton(opt, text=text, variable=v).grid(row=r, column=0, columnspan=3, sticky="w")
             self.flags[key] = v
+        ttk.Label(opt, text="Referencia pont (x,y; üres = nincs)").grid(row=r + 1, column=0, sticky="w", pady=2)
+        self.vars["ref_point"] = tk.StringVar(value="")
+        ttk.Entry(opt, textvariable=self.vars["ref_point"], width=16).grid(row=r + 1, column=1, columnspan=2, sticky="w")
         tune = ttk.Frame(opt)
-        tune.grid(row=r + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        tune.grid(row=r + 2, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.btn_tune = ttk.Button(tune, text="Gyors hangolás", command=self._start_tune)
         self.btn_tune.pack(side=tk.LEFT)
         self.btn_trial = ttk.Button(tune, text="Kalibráció próbafuttatással", command=self._start_trial)
@@ -236,6 +246,14 @@ class App(tk.Tk):
         self.flags["deconv"].set(True)
         self.flags["stretch"].set(False)
         self.flags["trial"].set(False)
+        self.flags["sigma"].set(True)
+        self.flags["linearize"].set(False)
+        self.flags["ecc_warm"].set(False)
+        for k in ("drizzle", "ugras", "dominans"):
+            if k in self.flags:
+                self.flags[k].set(False)
+        if "sat_mask" in self.flags:
+            self.flags["sat_mask"].set(True)
         self._save_settings()
         self.summary.delete("1.0", tk.END)
         self.summary.insert("1.0", "Az alapértékek visszaállítva.")
@@ -327,7 +345,12 @@ class App(tk.Tk):
     def _open_out(self):
         p = self.out.get()
         if p and os.path.isdir(p):
-            os.startfile(p)
+            if sys.platform.startswith("win"):
+                os.startfile(p)  # csak Windowson létezik
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", p])
+            else:
+                subprocess.Popen(["xdg-open", p])
 
     # ---------------------------------------------------------------- futtatás
     def _args(self):
@@ -345,11 +368,60 @@ class App(tk.Tk):
         if not f["distortion"]: a.append("--no-distortion")
         if not f["gain"]: a.append("--no-gain")
         if f["stretch"]: a.append("--stretch")
+        if not f.get("sigma", True): a.append("--no-sigma-clip")
+        if f.get("linearize"): a += ["--linearize-gamma", "2.2"]
+        if f.get("ecc_warm"): a.append("--ecc-warm")
+        if f.get("drizzle"): a += ["--drizzle", "1.5"]
+        if not f.get("sat_mask", True): a.append("--no-sat-mask")
+        if f.get("ugras"): a.append("--ugras-kezeles")
+        if f.get("dominans"): a.append("--dominans-terulet")
+        rp = v.get("ref_point", "").strip()
+        if rp: a += ["--ref-point", rp.replace(" ", "")]
         if f.get("trial"): a.append("--trial")
         a += ["--target", self.target.get()]
         if self.target.get() == "sun":
             a += ["--facula", v.get("facula") or "2.5"]
         return a
+
+    # numerikus mezők: (kulcs, felirat, min, max, egész-e)
+    _NUM_FIELDS = [("percent", "Legjobb képkockák (%)", 1, 100, False),
+                   ("min_frames", "Legalább ennyi kocka", 1, 500, True),
+                   ("candidates", "Jelöltek videónál (%)", 5, 100, False),
+                   ("half_box", "AP-box félszélesség (px)", 12, 128, True),
+                   ("search", "Keresési sugár (px)", 4, 64, True),
+                   ("knee", "Csúcsfény-levágás (knee)", 0.5, 1.0, False),
+                   ("defringe", "Színszegély-csillapítás", 0.0, 1.0, False),
+                   ("mineral", "Ásványi hold erőssége", 0.0, 10.0, False),
+                   ("facula", "Nap: fáklyamező-kiemelés", 0.0, 6.0, False),
+                   ("deconv_strength", "Dekonvolúció erőssége", 0.0, 1.0, False)]
+
+    def _validate_numbers(self):
+        """Indítás előtt ellenőrzi a numerikus mezőket; hiba esetén üzenetet mutat és False-t ad."""
+        for key, label, lo, hi, egesz in self._NUM_FIELDS:
+            if key not in self.vars:
+                continue
+            raw = self.vars[key].get().strip().replace(",", ".")
+            try:
+                v = int(raw) if egesz else float(raw)
+            except ValueError:
+                messagebox.showerror("holdstack",
+                                     f"A(z) „{label}” mezőbe számot írj (most ez áll benne: {raw!r}).")
+                return False
+            if not (lo <= v <= hi):
+                messagebox.showerror("holdstack",
+                                     f"A(z) „{label}” értéke {lo} és {hi} között lehet (most: {v}).")
+                return False
+        raw = self.vars["sharpen"].get().strip()
+        try:
+            vals = [float(x) for x in raw.split(",")]
+            if not vals or any(not (0 < x <= 100) for x in vals):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("holdstack",
+                                 "A wavelet rétegek vesszővel elválasztott, 0-nál nagyobb számok "
+                                 f"legyenek (pl. 2.0,1.5,1.2,1.0; most: {raw!r}).")
+            return False
+        return True
 
     def _start(self):
         inp, out = self.inp.get(), self.out.get()
@@ -361,6 +433,8 @@ class App(tk.Tk):
             return
         if not out:
             messagebox.showerror("holdstack", "Adj meg kimeneti mappát.")
+            return
+        if not self._validate_numbers():
             return
         self._save_settings()
         self.log.delete("1.0", tk.END)
@@ -387,7 +461,8 @@ class App(tk.Tk):
         logf = open(self._logpath, "wb")
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=logf, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, env=env, creationflags=flags)
+                                     stdin=subprocess.DEVNULL, env=env, creationflags=flags,
+                                     start_new_session=not sys.platform.startswith("win"))
         logf.close()  # a gyermek saját példánya nyitva marad
         threading.Thread(target=self._reader, args=(self.proc, self._logpath), daemon=True).start()
         self.btn_run.configure(state=tk.DISABLED)
@@ -422,9 +497,25 @@ class App(tk.Tk):
         except OSError:
             pass
 
+    def _kill_tree(self):
+        """A gyermekfolyamat és az általa indított folyamatok (AP-mérő workerek) leállítása.
+        Csak a fő folyamat terminate()-je árva workereket hagyna maga után."""
+        if not self.proc or self.proc.poll() is not None:
+            return
+        if sys.platform.startswith("win"):
+            # /T: a teljes folyamatfa, /F: kényszerített
+            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                self.proc.terminate()
+
     def _stop(self):
         if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+            self._kill_tree()
             self.stage.set("Leállítva")
 
     def _append(self, s):
@@ -587,7 +678,7 @@ class App(tk.Tk):
         if self.proc and self.proc.poll() is None:
             if not messagebox.askyesno("holdstack", "Fut a feldolgozás. Leállítod és kilépsz?"):
                 return
-            self.proc.terminate()
+            self._kill_tree()
         self._save_settings()
         self.destroy()
 

@@ -6,9 +6,16 @@ import numpy as np
 import cv2
 from scipy.spatial import cKDTree
 
+_SCALES = (1.0, 2.0, 4.0, 8.0)   # a Field simítási léptékei a finom (alap) σ többszörösei
 
-def make_grid(ref_gray, ref_mask, half_box=32, step=0, min_cover=0.7, struct_rel=0.05, min_bright=0.05):
-    """Lépcsőzetes AP-rács a referencián. Visszaad: (N,2) int tömb (y, x) és a struktúra-értékek."""
+
+def make_grid(ref_gray, ref_mask, half_box=32, step=0, min_cover=0.7, struct_rel=0.05, min_bright=0.05,
+              fill_gaps=False, gap_floor=0.25, gap_dist=1.4):
+    """Lépcsőzetes AP-rács a referencián. Visszaad: (N,2) int tömb (y, x) és a struktúra-értékek.
+
+    fill_gaps: a struktúra-küszöb alatt maradt, de gap_floor*küszöb fölötti helyeket is felveszi, ha
+    a közelükben (gap_dist*lépés) nincs AP - így a gyengén strukturált peremnél sem marad lyuk a
+    lefedettségben (ott a mező kitöltésre szorulna). A sűrűn lefedett területen nem változtat."""
     H, W = ref_gray.shape
     step = step or int(round(1.5 * half_box))
     b = cv2.GaussianBlur(ref_gray, (0, 0), 1.5)
@@ -32,7 +39,22 @@ def make_grid(ref_gray, ref_mask, half_box=32, step=0, min_cover=0.7, struct_rel
     cand = np.array(cand, int); struct = np.array(struct)
     if len(cand) == 0:
         raise RuntimeError("Nincs alkalmas alignment point (túl kicsi Hold vagy túl nagy AP-méret)")
-    keep = struct >= struct_rel * struct.max()
+    thr = struct_rel * struct.max()
+    keep = struct >= thr
+    if fill_gaps and keep.any():
+        extra = np.nonzero(~keep & (struct >= gap_floor * thr))[0]
+        if len(extra):
+            extra = extra[np.argsort(-struct[extra])]        # a legerősebb szerkezetű jelölt előre
+            have = cand[keep].astype(np.float64)
+            dmin = cKDTree(have).query(cand[extra].astype(np.float64))[0]
+            far = extra[dmin > gap_dist * step]
+            added = []
+            for j in far:                                    # mohó, hogy az újak se zsúfolódjanak
+                p = cand[j].astype(np.float64)
+                if all(np.hypot(*(p - cand[a])) > gap_dist * step for a in added):
+                    added.append(j)
+            if added:
+                keep[np.array(added)] = True
     return cand[keep], struct[keep], step
 
 
@@ -74,9 +96,11 @@ def _box_sums(img_int, y0, x0, h, w):
     return (img_int[y0 + h, x0 + w] - img_int[y0, x0 + w] - img_int[y0 + h, x0] + img_int[y0, x0])
 
 
-def local_quality_at(gray_frame, pts, half_box):
+def local_quality_at(gray_frame, pts, half_box, sat_level=None):
     """AP-nkénti élesség az EREDETI (nem interpolált) képkockán: Laplace-var / átlag².
-    pts: az AP-k helye a képkockában (N,2) [x, y]."""
+    pts: az AP-k helye a képkockában (N,2) [x, y].
+    sat_level esetén a telített pixelek aránya a boxban büntet: q *= (1-frac)²,
+    alsó korláttal (0,02), hogy teljesen telített anyagon se nullázódjon minden súly."""
     Hh, Ww = gray_frame.shape
     q = np.zeros(len(pts), np.float32)
     hb = half_box
@@ -106,6 +130,13 @@ def local_quality_at(gray_frame, pts, half_box):
     var = _box_sums(Il2, by, bx, T, T) / n - ml * ml
     good = mu > 1e-3
     q[a[good]] = (var[good] / (mu[good] ** 2)).astype(np.float32)
+    if sat_level is not None:
+        Is = cv2.integral((gray_frame[Y0:Y1, X0:X1] >= sat_level).astype(np.float32),
+                          sdepth=cv2.CV_64F)
+        frac = _box_sums(Is, by, bx, T, T) / n
+        # alsó korlát: ha minden box telített, a rangsor megmarad, nem nullázódik minden
+        pen = np.maximum((1.0 - frac) ** 2, 0.02)
+        q[a] = (q[a] * pen).astype(np.float32)
     return q
 
 
@@ -192,30 +223,57 @@ class Field:
         self.yi = np.clip(np.round(fy).astype(int), 0, self.hs - 1)
         self.xi = np.clip(np.round(fx).astype(int), 0, self.ws - 1)
         self.sigma = 0.75 * step / self.f
-        den = self._conv(np.ones(len(aps), np.float32))
+        # többléptékű simítás: finom (lefedett terület) -> durva (a lefedettség határán túl)
+        self.dens = self._blur_all(self._scatter(np.ones(len(aps), np.float32)))
+        den = self.dens[0]
         self.den = den
         self.D0 = float(np.median(den[self.yi, self.xi]))
         self.cover = np.clip(den / self.D0, 0, 1)
+        # a súlyok AP-alapú -> globális átmenete széles és sima (kb. 3 AP-lépés), nem éles varrat
+        t = np.clip(self.dens[2] / (0.6 * self.D0), 0, 1)
+        self.cover_w = (t * t * (3 - 2 * t)).astype(np.float32)
 
-    def _conv(self, vals):
+    def _scatter(self, vals):
         g = np.zeros((self.hs, self.ws), np.float32)
         for a in range(2):
             for b in range(2):
                 np.add.at(g, (self._iy[a], self._ix[b]), vals * self._wy[a] * self._wx[b])
-        return cv2.GaussianBlur(g, (0, 0), self.sigma)
+        return g
+
+    def _blur_all(self, g):
+        return [cv2.GaussianBlur(g, (0, 0), self.sigma * s) for s in _SCALES]
+
+    def _conv(self, vals):
+        return cv2.GaussianBlur(self._scatter(vals), (0, 0), self.sigma)
+
+    def _fill(self, num, den):
+        """Normált konvolúció többléptékű kitöltéssel: ahol a finom léptékben kevés az AP, a
+        durvább lépték értéke veszi át (sima átmenettel) - a lefedettségen túl a legközelebbi AP-k
+        mezője folytatódik, nem halványul nullára."""
+        v = num[-1] / np.maximum(den[-1], 1e-9)
+        for k in range(len(num) - 2, -1, -1):
+            t = np.clip(den[k] / (0.5 * self.D0), 0, 1)
+            c = t * t * (3 - 2 * t)
+            v = c * (num[k] / np.maximum(den[k], 1e-9)) + (1 - c) * v
+        return v
 
     def up(self, coarse):
         big = cv2.resize(coarse, (self.ws * self.f, self.hs * self.f), interpolation=cv2.INTER_LINEAR)
         return big[:self.H, :self.W]
 
     def shift(self, vals, valid):
-        """Eltolási mező (durva rácson); kevés AP-nál 0 felé halványul."""
+        """Eltolási mező (durva rácson). Kevés AP-nál a durvább léptékű mezőből töltődik ki (a
+        legközelebbi AP-k eltolása folytatódik), nem halványul nullára, ami a lefedettség szélén
+        elmosódást és varratot adna."""
         w = valid.astype(np.float32)
-        num = self._conv(vals * w)
-        den = self._conv(w)
-        return num / np.maximum(den, 0.5 * self.D0)
+        num = self._blur_all(self._scatter(vals * w))
+        den = self._blur_all(self._scatter(w))
+        return self._fill(num, den)
 
     def weight(self, ap_w, glob_w):
-        """Súlytérkép (durva rácson): AP-lefedett helyen az AP-súlyok, máshol a globális súly."""
-        wap = self._conv(ap_w.astype(np.float32)) / np.maximum(self.den, 1e-6)
-        return self.cover * wap + (1 - self.cover) * glob_w
+        """Súlytérkép (durva rácson): AP-lefedett helyen az AP-súlyok (a lefedettségen túl a
+        környező AP-k súlyának kitöltött folytatása), a lefedettségtől távol a globális súly,
+        széles, sima átmenettel."""
+        num = self._blur_all(self._scatter(ap_w.astype(np.float32)))
+        wap = self._fill(num, self.dens)
+        return self.cover_w * wap + (1 - self.cover_w) * glob_w

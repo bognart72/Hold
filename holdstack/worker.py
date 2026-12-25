@@ -28,6 +28,8 @@ def init(ctx):
 def measure_frame(i, raw):
     c = _C
     f = to_float(raw)
+    if c.get("linearize_gamma"):
+        f = np.clip(f, 0, None) ** np.float32(c["linearize_gamma"])
     if c["inv_g"] is not None:
         f *= c["inv_g"][..., None]
     g_ = c["gains"].get(i)
@@ -40,4 +42,4 @@ def measure_frame(i, raw):
     wb = cv2.GaussianBlur(np.where(valid, w, 0).astype(np.float32), (0, 0), 1.0)
     s, o, _ = apmod.measure(wb, valid, c["refb"], c["aps"], c["hb"], c["search"], c["min_corr"])
     pts = fm.points(c["aps"][:, ::-1].astype(np.float64))
-    return i, s, o, apmod.local_quality_at(g, pts, c["hb"])
+    return i, s, o, apmod.local_quality_at(g, pts, c["hb"], sat_level=c.get("sat_level"))

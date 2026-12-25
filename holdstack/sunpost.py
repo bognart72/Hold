@@ -30,36 +30,6 @@ def limb_psf_sigma(L, mask, n_ang=720):
     return lps(L, mask, n_ang)
 
 
-def _limb_psf_sigma_moment(L, mask, n_ang=720):
-    """RÉGI becslés (második momentum ±3 px-es ablakban) — kb. 1,6 px fölött telítődik, nem használt."""
-    cx, cy, R = disc(mask)
-    rr = np.arange(-20, 20.01, 0.25)
-    ang = np.linspace(0, 2 * np.pi, n_ang, endpoint=False)
-    xs = (cx + (R + rr[None, :]) * np.cos(ang[:, None])).astype(np.float32)
-    ys = (cy + (R + rr[None, :]) * np.sin(ang[:, None])).astype(np.float32)
-    prof = cv2.remap(L.astype(np.float32), xs, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-    # minden szögnél külön a profil legmeredekebb pontjára igazítva (a perem nem tökéletes kör)
-    d = -np.gradient(prof, rr, axis=1)
-    sig = []
-    for k in range(n_ang):
-        dk = d[k]
-        i = int(np.argmax(dk))
-        if i < 12 or i > len(rr) - 13:
-            continue
-        seg = dk[i - 12:i + 13].copy()
-        seg -= np.median(dk)                 # háttér-gradiens (szélsötétedés) le
-        seg = np.clip(seg, 0, None)
-        if seg.sum() <= 0:
-            continue
-        x = rr[i - 12:i + 13]
-        mu = (seg * x).sum() / seg.sum()
-        sig.append(np.sqrt((seg * (x - mu) ** 2).sum() / seg.sum()))
-    if len(sig) < n_ang * 0.3:
-        return None
-    s = float(np.median(sig))
-    return s if 0.4 <= s <= 8 else None
-
-
 def rl_deconv(L, sigma, iters=25, clip=1.6, mask=None):
     """Richardson–Lucy dekonvolúció Gauss-PSF-fel, csillapítással (az arány [1/clip, clip]-re vágva)."""
     L = np.clip(L.astype(np.float32), 1e-5, None)
@@ -106,12 +76,14 @@ def enhance(img, mask, sigma=None, iters=30, spot_gain=0.0, facula_gain=2.5, lim
     if sigma is None:
         sigma = limb_psf_sigma(L, mask)
     info["psf_sigma"] = sigma
+    # hol van folt: kompakt, a helyi háttérnél ≥10%-kal sötétebb területek (a foltkereső szabálya);
+    # a nagy kiterjedésű, enyhe sötétedés (szélsötétedés, felszíni foltosság) NEM folt.
+    # Egyszer számoljuk: a dekonvolúció súlyozásához és az infóhoz is ez kell.
+    dark = spot_mask(L, mask, rho)
+    info["spot_area_px"] = int(dark.sum())
     # 1–2. dekonvolúció (csak ha a PSF megbízhatóan mérhető)
     if sigma is not None:
         Lrl = rl_deconv(L, sigma * psf_frac, iters)    # alábecsült PSF: kevesebb túllövés
-        # hol van folt: kompakt, a helyi háttérnél ≥10%-kal sötétebb területek (a foltkereső szabálya);
-        # a nagy kiterjedésű, enyhe sötétedés (szélsötétedés, felszíni foltosság) NEM folt
-        dark = spot_mask(L, mask, rho)
         near = cv2.dilate(dark.astype(np.uint8),
                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(6 * sigma) * 2 + 1,) * 2))
         wspot = cv2.GaussianBlur(near.astype(np.float32), (0, 0), 2 * sigma)
@@ -144,5 +116,4 @@ def enhance(img, mask, sigma=None, iters=30, spot_gain=0.0, facula_gain=2.5, lim
     Lout = np.where(mask, r_f * bg, Ld)
     ratio = Lout / np.maximum(L, 1e-5)
     out = im * ratio[..., None] if im.ndim == 3 else Lout
-    info["spot_area_px"] = int(spot_mask(L, mask, rho).sum())
     return np.clip(out, 0, None), info

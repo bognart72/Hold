@@ -290,28 +290,6 @@ def score(out, truth, mask):
     return float(np.sqrt(np.mean(e * e)) / max(float(truth[mask].mean()), 1e-6))
 
 
-GRID = dict(rl_iters=(0, 10, 20, 40), gain=(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
-            shape=(0.35, 0.55, 0.75), k=(0.0, 1.0, 2.0, 3.0), clamp=(None, 0.25))
-
-
-def search(D, T, mask, psf, grid=GRID, log=None):
-    """Rácskeresés: D (lerontott) → T (igazság). Visszaad: (legjobb p, pontszám, összes eredmény)."""
-    sel = _sel(mask, D)
-    cache = {}
-    res = []
-    for it in grid["rl_iters"]:
-        if it and not psf:
-            continue
-        for g in grid["gain"]:
-            for sh in (grid["shape"] if g > 0 else (0.5,)):
-                for k in (grid["k"] if g > 0 else (0.0,)):
-                    for c in grid["clamp"]:
-                        p = dict(rl_iters=it, rl_frac=0.9, gain=g, shape=sh, k=k, clamp=c)
-                        res.append((score(sharpen_L(D, p, psf, sel, cache), T, mask), p))
-    res.sort(key=lambda r: r[0])
-    return res[0][1], res[0][0], res
-
-
 def pick_window(mask, size=1024):
     """Kalibrációs ablak: a korong és a perem is benne legyen (lefedettség ~70%)."""
     H, W = mask.shape
@@ -328,24 +306,3 @@ def pick_window(mask, size=1024):
                 best, bv = (y, x), v
     y, x = best
     return y, x, y + s, x + s
-
-
-def calibrate(img, mask, log=None, grid=GRID):
-    """Önkalibráció a stackon. Visszaad: (p, info)."""
-    L = lum(img.astype(np.float32))
-    psf = limb_psf_sigma(L, mask)
-    info = dict(psf_sigma=psf)
-    if psf is None:
-        info["msg"] = "a perem nem mérhető — alapértelmezett élesítés"
-        return dict(DEFAULT), info
-    y0, x0, y1, x1 = pick_window(mask)
-    T = L[y0:y1, x0:x1]
-    m = mask[y0:y1, x0:x1].astype(bool)
-    nz = noise_texture(T, m)
-    D = cv2.GaussianBlur(T, (0, 0), psf) + (nz if nz is not None else 0)
-    p, sc, res = search(D, T, m, psf, grid)
-    base = [r for r in res if r[1]["rl_iters"] == 0 and r[1]["gain"] == 0][0][0]
-    old = score(sharpen_L(D, dict(DEFAULT), psf), T, m)
-    info.update(window=[int(y0), int(x0), int(y1), int(x1)], best=p, score=sc, score_none=base,
-                score_default=old, tried=len(res))
-    return p, info

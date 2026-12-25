@@ -28,7 +28,7 @@ def src_is_color(src):
         return raw.ndim == 3 and raw.shape[2] >= 3 and not (
             np.array_equal(raw[..., 0], raw[..., 1]) and np.array_equal(raw[..., 1], raw[..., 2]))
     return False
-from .post import wavelet_sharpen, soft_clip, stretch, clipped_fraction, save16, save8, sun_enhance, tone_balance
+from .post import wavelet_sharpen, soft_clip, stretch, clipped_fraction, save16, save8, sun_enhance, tone_params, tone_linear, tone_finish, tone_info
 
 
 @dataclass
@@ -70,6 +70,8 @@ class Config:
     trial_frames: int = 80         # legfeljebb ennyi képkockán fut a kalibráció
     trial_tile: int = 1024         # a kalibrációs csempe mérete (px)
     processes: bool = True         # AP-mérés külön folyamatokban (GIL nélkül, valódi párhuzamosság)
+    feliratozas: bool = True       # külön _feliratozott kép: holdfelszíni alakzatok neve (Hold)
+    ido: str = ""                  # felvétel ideje kézzel (ha a metaadatból nem olvasható)
     kiegyenlites: bool = True      # külön _kiegyenlitett kép: kivilágosítás + színegyensúly (Hold)
     stretch: bool = False          # automatikus széthúzás (alapból KI: a fényesség = a bemenetével)
     sigma_clip: float = 2.5        # pixelenkénti kiugróérték-szűrés a stackben (0 = ki; mért alap: 2.5)
@@ -937,6 +939,7 @@ def run(inp, outdir, cfg: Config = Config()):
     sharpinfo = dict(mode="wavelet", amounts=list(cfg.sharpen))
     dfr = colormod.defringe(lin, cfg.defringe)
     sharp_lin = None
+    sharp_fn = None                                 # ugyanaz az élesítés a normalizált ágon is
     if cfg.sharpen_mode == "auto" and not sun:
         # Hold: Richardson–Lucy a megvilágított peremből mért PSF-fel (mérésekkel igazolt alapbeállítás);
         # a Napnál a teljes korong dekonvolúciója a granulációt rontotta, ott a _nap_reszlet dolgozik
@@ -947,7 +950,8 @@ def run(inp, outdir, cfg: Config = Config()):
             psf = sharpmod.limb_psf_sigma(sharpmod.lum(lin), cm)
         if psf is not None:
             sp = dict(sharpmod.AUTO, strength=float(np.clip(cfg.deconv_strength, 0, 1)))
-            sharp_lin = sharpmod.apply(dfr, sp, psf, cm, psf_map=pmap)
+            sharp_fn = lambda im_, sp=sp, psf=psf, pmap=pmap: sharpmod.apply(im_, sp, psf, cm, psf_map=pmap)
+            sharp_lin = sharp_fn(dfr)
             sharpinfo = dict(mode="auto", psf_sigma=psf, params=sp)
             if pinfo is not None:
                 sharpinfo["psf_map"] = pinfo
@@ -973,20 +977,60 @@ def run(inp, outdir, cfg: Config = Config()):
     save8(os.path.join(outdir, f"{base}_elesitett.png"), sharp_img)
     save16(os.path.join(outdir, f"{base}_wavelet.tif"), wav_img)
     save8(os.path.join(outdir, f"{base}_wavelet.png"), wav_img)
+    # ---- B ág: vizuálisan (fényesség + színhőmérséklet) normalizált stack, rajta ugyanaz az élesítés,
+    # wavelet és ásványi feldolgozás. A normalizálás lineáris része (fekete pont, színegyensúly,
+    # erősítés) az élesítés ELŐTT fut (a dekonvolúció lineáris adatot vár, a PSF ugyanaz), a
+    # nemlineáris rész (középtónus-görbe, csúcsfény) utána. Az A ág (eredeti stack) kimenetei változatlanok.
     tone = dict(enabled=False)
+    k_sharp = k_stack = None
     if cfg.kiegyenlites and not sun:
-        bal, tinfo = tone_balance(sharp_img, cm)
-        save16(os.path.join(outdir, f"{base}_kiegyenlitett.tif"), bal)
-        save8(os.path.join(outdir, f"{base}_kiegyenlitett.png"), bal)
-        tone = dict(enabled=True, **tinfo)
-        _log(f"kiegyenlített kép (_kiegyenlitett): fényesség x{tinfo['gain']:.2f}, korong-medián "
-             f"{tinfo['median_before']:.2f} -> {tinfo['median_after']:.2f}"
-             + (f", színegyensúly BGR {tinfo['wb_gains_bgr']}" if 'wb_gains_bgr' in tinfo else ""), t0)
+        TP = tone_params(lin, cm)
+        lin_k = tone_linear(lin, TP)
+        dfr_k = colormod.defringe(lin_k, cfg.defringe)
+        k_stack = tone_finish(lin_k, TP)
+        k_wav = tone_finish(np.maximum(wavelet_sharpen(dfr_k, cfg.sharpen), 0), TP)
+        k_sharp = k_wav if sharp_fn is None else tone_finish(np.maximum(sharp_fn(dfr_k), 0), TP)
+        for nm, im_ in (("stack", k_stack), ("elesitett", k_sharp), ("wavelet", k_wav)):
+            save16(os.path.join(outdir, f"{base}_kiegyenlitett_{nm}.tif"), im_)
+            save8(os.path.join(outdir, f"{base}_kiegyenlitett_{nm}.png"), im_)
+        tinfo = tone_info(TP, k_stack, cm)
+        tone = dict(enabled=True, **tinfo, saturated_sharpened=clipped_fraction(k_sharp, cm))
+        _log(f"kiegyenlített ág (_kiegyenlitett_stack/_elesitett/_wavelet): fényesség x{tinfo['gain']:.2f}, "
+             f"korong-medián {tinfo['median_before']:.2f} -> {tinfo['median_after']:.2f}"
+             + (f", színegyensúly BGR {tinfo['wb_gains_bgr']}" if tinfo['wb_gains_bgr'] else "")
+             + f", beégett {tone['saturated_sharpened'] * 100:.3f}%", t0)
+    labels = dict(enabled=False)
+    if cfg.feliratozas and not sun:
+        from . import features as featmod
+        try:
+            when = featmod.parse_time(cfg.ido) if cfg.ido else featmod.capture_time(inp)
+            if k_sharp is not None:
+                limg = k_sharp
+            else:
+                TPl = tone_params(sharp_img, cm)
+                limg = tone_finish(tone_linear(sharp_img, TPl), TPl)
+            lab, linfo = featmod.label_image(limg, cm, when, lum=sharpmod.lum(sharp_img))
+        except Exception as ex:                       # a feliratozás sosem állíthatja meg a futást
+            lab, linfo = None, dict(ok=False, msg=f"hiba: {ex}")
+        labels = dict(enabled=True, **linfo)
+        if lab is not None:
+            cv2.imwrite(os.path.join(outdir, f"{base}_feliratozott.png"), lab)
+            _log(f"feliratozott kép (_feliratozott): {len(linfo.get('labels', []))} alakzat; tájolás "
+                 f"{linfo['theta']:.1f}°, illeszkedés {linfo['corr']:.2f}, perspektív finomítás: "
+                 + ("igen" if linfo.get("refine", {}).get("ecc") and "msg" not in linfo.get("refine", {}) else "nem"),
+                 t0)
+        else:
+            _log(f"feliratozás kimarad: {linfo.get('msg', '')}", t0)
     if cfg.mineral > 0 and lin.ndim == 3:
         mineral = colormod.mineral_moon(colormod.defringe(lin, max(cfg.defringe, 0.7)), cfg.mineral, cm,
                                         luminance=sharp_img)
         save16(os.path.join(outdir, f"{base}_mineral.tif"), mineral)
         save8(os.path.join(outdir, f"{base}_mineral.png"), mineral)
+        if k_stack is not None:
+            mineral_k = colormod.mineral_moon(colormod.defringe(k_stack, max(cfg.defringe, 0.7)), cfg.mineral,
+                                              cm, luminance=k_sharp)
+            save16(os.path.join(outdir, f"{base}_kiegyenlitett_mineral.tif"), mineral_k)
+            save8(os.path.join(outdir, f"{base}_kiegyenlitett_mineral.png"), mineral_k)
         _log(f"ásványi hold (mineral moon) kép elkészült, erősség {cfg.mineral:g}", t0)
     if sun and cfg.sun_enhance:
         enh = sun_enhance(lin, cm)
@@ -1030,7 +1074,7 @@ def run(inp, outdir, cfg: Config = Config()):
         local_shift_px=dict(median=float(np.median(shmag)) if shmag.size else None,
                             p95=float(np.percentile(shmag, 95)) if shmag.size else None),
         flat={k: v for k, v in calib.items() if k != "gains"}, distortion=dinfo, brightness=bright,
-        trial_calibration=trial_info, ugras_kezeles=ugras_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo, kiegyenlites=tone,
+        trial_calibration=trial_info, ugras_kezeles=ugras_info, target=cfg.target, sun_detail=sundet, sharpening=sharpinfo, kiegyenlites=tone, feliratozas=labels,
         dust={k: v for k, v in dust_info.items() if k != "speck_list"} | (
             {"specks_top": dust_info.get("speck_list", [])[:10]} if dust_info.get("enabled") else {}),
         chromatic_aberration=dict(per_frame=cainfo, residual_on_stack=ca2),

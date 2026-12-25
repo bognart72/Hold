@@ -66,8 +66,12 @@ def main():
                    help="'mineral moon' színerősítés (alap: 4; Holdnál mindig készül, 0 = mégse)")
     p.add_argument("--deconv-strength", type=float, default=0.7,
                    help="dekonvolúciós élesítés erőssége 0-1 (alap: 0.7; nagyobb = élesebb, de zajosabb)")
+    p.add_argument("--no-feliratozas", dest="feliratozas", action="store_false",
+                   help="ne készüljön _feliratozott (holdfelszíni alakzatok nevével ellátott) kép")
+    p.add_argument("--ido", default="", help="a felvétel ideje, ha a metaadatból nem olvasható "
+                   "(helyi idő: \"2026-12-24 20:15\", vagy ISO időzónával)")
     p.add_argument("--no-kiegyenlites", dest="kiegyenlites", action="store_false",
-                   help="ne készüljön _kiegyenlitett (kivilágosított, színegyensúlyozott) kép")
+                   help="ne készüljön a normalizált ág (_kiegyenlitett_stack/_elesitett/_wavelet/_mineral)")
     p.add_argument("--no-psf-helyfuggo", dest="psf_helyfuggo", action="store_false",
                    help="egyetlen PSF a dekonvolúcióhoz (alap: helyfüggő, a perem szektoronként mérve)")
     p.add_argument("--sigma-clip", type=float, default=None,
@@ -148,7 +152,7 @@ def _config(a, v, sharpen):
                  target="sun" if a.target in ("sun", "nap") else "moon", dust=a.dust,
                  sun_enhance=not a.no_sun_enhance, sun_detail=not a.no_sun_detail, facula_gain=a.facula,
                  sharpen_mode=a.sharpen_mode, deconv_strength=a.deconv_strength,
-                 psf_helyfuggo=a.psf_helyfuggo, kiegyenlites=a.kiegyenlites,
+                 psf_helyfuggo=a.psf_helyfuggo, kiegyenlites=a.kiegyenlites, feliratozas=a.feliratozas, ido=a.ido,
                  **_extra(a))
 
 

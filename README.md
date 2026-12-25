@@ -273,26 +273,67 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
-## v0.9 – kivilágosított, színegyensúlyozott kép (`_kiegyenlitett`)
+## v0.10 – holdfelszíni alakzatok automatikus feliratozása (`_feliratozott`)
 
-A telefonos felvétel gyakran túl sötét, és kék vagy rózsaszín árnyalatú (a telefon
-fehéregyensúlya az éjszakai égre áll be). Holdnál most mindig elkészül egy további kép is,
-`*_kiegyenlitett.tif` / `.png` néven. Az élesített képből indul, az eddigi kimeneteken nem változtat.
-1. **Fekete pont:** az égi háttér csatornánkénti mediánja levonódik, így az ég fekete lesz, nem kékes.
-2. **Színegyensúly:** a korong közepesen fényes pixelei alapján enyhén meleg szürkére áll be
-   (B:G:R = 0,93 : 1 : 1,05). A Hold valódi színe enyhén sárgás-barnás, a tökéletes szürke
-   hidegzöldesnek hatna. A sötét és a telített pixelek nem számítanak bele.
-3. **Fényesség:** a korong 99,8-as percentilise 0,92-re kerül, így van fej-tér és nincs beégés
-   (legfeljebb 6× erősítés). Ha a medián ezután is 0,30 alatt marad, egy középtónus-görbe emel rajta,
-   a csúcsfény érintetlen marad. A görbe a fénysűrűségre hat, a színarányok megmaradnak.
+Holdnál egy további kép is készül, `*_feliratozott.png` néven. A kiegyenlített élesített képre (`_kiegyenlitett_elesitett`) kerülnek rá a
+tengerek és a nagy kráterek nevei (84 alakzat, latin IAU-nevekkel). A felirat nélküli képek
+külön maradnak.
 
-| kép | korong-medián előtte → utána | színkorrekció (B, G, R) | beégett pixel |
-|---|---|---|---|
-| sötét, kékes referenciakép | 0,21 → 0,45 | erős kéklevonás | 0% |
-| `beegett.mp4` stack | 0,39 → 0,46 | enyhe | 0% |
-| `h001` stack | 0,50 → 0,61 | enyhe | 0% |
+Lépései:
+1. **Efemerisz:** a felvétel idejéből számolódik, a Meeus-féle Astronomical Algorithms 47. és
+   53. fejezete alapján. Videónál a `creation_time` mezőből, képsorozatnál az EXIF-ből, vagy kézzel
+   a `--ido "2026-12-24 20:15"` kapcsolóval. Ebből jön a libráció (melyik perem látszik jobban) és
+   a Nap iránya. A könyv 53.a példáját 0,005°-on belül adja vissza. A helyadatot nem használja.
+2. **Tájolás:** a Hold elforgatását és egy esetleges tükrözést keresi meg, mert alt-az távcsőnél és
+   telefonnál ez tetszőleges. A peremkörből és egy modellképből dolgozik: tengerek albedója ×
+   megvilágítás. A korrelációs csúcs legyen erős és egyértelmű, különben nincs felirat.
+3. **Perspektív finomítás:** a ferde telefon miatt a stack a referencia-kocka perspektívájában van,
+   így a korong nem pontos kör. Emiatt a feliratok eleinte ~75 px-re (0,075 R) elcsúsztak. A
+   tengerekből és a kráterek árnyalt domborzatából renderelt modellkép homográfiás ECC-illesztése ezt
+   kijavítja: a h001-en Copernicus (−2, 0) px, Plato (4, 12) px.
+4. **Felirat:** csak a megvilágított, Föld felé néző alakzatok kapnak nevet. A híresebbek
+   (Tycho, Copernicus, Plato…) elsőbbséget kapnak, a feliratok nem fedik egymást.
 
-Kikapcsolás: `--no-kiegyenlites`. Nap-módban nem készül (ott a `_nap_kiemelt` a megfelelő).
+| eset | eredmény |
+|---|---|
+| teljes vagy gibbous korong, időponttal | a feliratok ~5–15 px-en belül a helyükön |
+| időpont nélkül (pl. metaadat nélküli kép) | működik, a Nap iránya a képből jön; pontatlanabb (~0,05 R) |
+| közeli felvétel (a korongnak < 60%-a látszik) | **nincs felirat**: a tájolás így nem megbízható, téves név helyett inkább semmi |
+
+Kikapcsolás: `--no-feliratozas`. A grafikus felületen jelölőnégyzet is van rá. Utólag bármely
+holdképre: `python tools/feliratoz.py KEP [--forras VIDEO] [--ido "..."]`.
+
+## v0.9 – két feldolgozási ág: eredeti és vizuálisan normalizált stack
+
+A telefonos felvétel gyakran túl sötét, és kék vagy rózsaszín árnyalatú (a telefon fehéregyensúlya az
+éjszakai égre áll be). Holdnál ezért a feldolgozás most két ágon fut, mindkettő teljes:
+
+| ág | kiinduló kép | kimenetek |
+|---|---|---|
+| **A – eredeti** | a stack úgy, ahogy van (fényessége = a bemenetéé) | `_stack`, `_elesitett`, `_wavelet`, `_mineral` (változatlanok, bitre azonosak a korábbiakkal) |
+| **B – normalizált** | fényességre és színhőmérsékletre normalizált stack | `_kiegyenlitett_stack`, `_kiegyenlitett_elesitett`, `_kiegyenlitett_wavelet`, `_kiegyenlitett_mineral` |
+
+A normalizálás két részből áll, és közöttük fut az élesítés, mert a dekonvolúció lineáris adatot vár:
+1. **Lineáris rész (élesítés előtt):**
+   - fekete pont: az égi háttér csatornánkénti mediánja levonódik, így az ég fekete lesz;
+   - színegyensúly: a korong közepesen fényes pixelei alapján enyhén meleg szürkére áll be
+     (B:G:R = 0,93 : 1 : 1,05). A Hold valódi színe enyhén sárgás-barnás, a tökéletes szürke
+     hidegzöldesnek hatna;
+   - fényesség: a korong 99,8-as percentilise 0,92-re kerül (fej-tér, nincs beégés), legfeljebb 6×.
+2. **Élesítés, wavelet, ásványi hold:** ugyanazok a beállítások és ugyanaz a peremből mért PSF,
+   mint az A ágon. Az élesítés küszöbei a korong mediánjához viszonyítottak, ezért a normalizált
+   képen ugyanúgy működnek.
+3. **Nemlineáris rész (élesítés után):** ha a korong mediánja ezután is 0,30 alatt van, egy
+   középtónus-görbe emel rajta, a csúcsfény érintetlen marad. Utána színtartó csúcsfény-kezelés.
+
+| kép | korong-medián előtte → utána | beégett pixel |
+|---|---|---|
+| sötét, kékes referenciakép | 0,21 → 0,45, a kék árnyalat eltűnt | 0% |
+| `beegett.mp4` stack | 0,39 → 0,46 | 0% |
+| `h001` stack | 0,51 → 0,63 | 0% |
+
+Kikapcsolás: `--no-kiegyenlites`. Ilyenkor csak az A ág készül. Nap-módban nincs B ág, ott a
+`_nap_kiemelt` a megfelelő.
 
 ## v0.8.1 – gyorsítás, bitre azonos eredménnyel
 
@@ -506,7 +547,9 @@ Példa: a mintavideóra 36 px-es AP-boxot, 13 px-es keresést, erős élesítés
 | `--mineral` | 4 | „mineral moon” (ásványi hold) színerősítés; Holdnál mindig készül (0 = mégse) |
 | `--deconv-strength` | 0.7 | a dekonvolúciós élesítés erőssége 0–1 |
 | `--no-psf-helyfuggo` | (helyfüggő) | egyetlen PSF a dekonvolúcióhoz a helyfüggő helyett |
-| `--no-kiegyenlites` | (készül) | ne készüljön `_kiegyenlitett` (kivilágosított, színegyensúlyozott) kép |
+| `--no-feliratozas` | (készül) | ne készüljön `_feliratozott` kép (alakzatnevek) |
+| `--ido` | (metaadat) | a felvétel ideje, ha a metaadatból nem olvasható |
+| `--no-kiegyenlites` | (készül) | ne készüljön a normalizált (B) ág: `_kiegyenlitett_*` képek |
 
 ### Kromatikus aberráció
 
@@ -544,7 +587,8 @@ Holdnál mindig elkészül: `*_mineral.tif` és `*_mineral.png` (erősség: `--m
   - `*_stack`: az élesítetlen stack
   - `*_elesitett`: dekonvolúciós élesítéssel (Napnál és `--sharpen-mode wavelet` esetén waveletes)
   - `*_wavelet`: a régi wavelet-élesítéssel, összehasonlításhoz
-  - `*_kiegyenlitett`: kivilágosított, színegyensúlyozott kép (csak Holdnál)
+  - `*_kiegyenlitett_stack/_elesitett/_wavelet/_mineral`: ugyanez a fényességre és színhőmérsékletre normalizált stackből (csak Holdnál)
+  - `*_feliratozott`: a kiegyenlített kép a felszíni alakzatok nevével (csak Holdnál)
   - `*_mineral`: ásványi hold (csak Holdnál)
 - `*_aps.jpg`: az alignment pointok a referencián. Zöld = megbízható, piros = gyakran sikertelen.
 - `*_flat.png`: a becsült vinyettálás.

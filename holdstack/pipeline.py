@@ -1016,8 +1016,8 @@ def run(inp, outdir, cfg: Config = Config()):
         if lab is not None:
             cv2.imwrite(os.path.join(outdir, f"{base}_feliratozott.png"), lab)
             _log(f"feliratozott kép (_feliratozott): {len(linfo.get('labels', []))} alakzat; tájolás "
-                 f"{linfo['theta']:.1f}°, illeszkedés {linfo['corr']:.2f}, perspektív finomítás: "
-                 + ("igen" if linfo.get("refine", {}).get("ecc") and "msg" not in linfo.get("refine", {}) else "nem"),
+                 f"{linfo['theta']:.1f}°, illeszkedés {linfo['corr']:.2f}, finomítás: "
+                 + linfo.get("refine", {}).get("method", "nincs"),
                  t0)
         else:
             _log(f"feliratozás kimarad: {linfo.get('msg', '')}", t0)

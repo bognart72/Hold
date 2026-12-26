@@ -382,11 +382,12 @@ def orient(L, cx, cy, R, eph, inside=0.96, target_R=110, sun_search=False):
         cand = [(score(th0 + k * step, mi0), th0 + k * step) for k in range(-4, 5)]
         best, th0 = max(cand)
     # második legjobb, a legjobbtól >25°-ra (vagy a tükrözött változat)
-    second = max((r for r in res[1:] if r[2] != mi0 or abs(((r[1] - th0 + 180) % 360) - 180) > 25),
-                 default=(0.0, 0, False))[0]
-    margin = best - second
+    alt = max((r for r in res[1:] if r[2] != mi0 or abs(((r[1] - th0 + 180) % 360) - 180) > 25),
+              default=(0.0, 0, False))
+    margin = best - alt[0]
     ok = best > 0.35 and margin > 0.05
     return dict(theta=round(th0 % 360.0, 2), mirror=bool(mi0), corr=round(best, 3), margin=round(margin, 3),
+                alt=dict(theta=float(alt[1]), mirror=bool(alt[2]), corr=round(alt[0], 3)),
                 ok=bool(ok), msg="" if ok else "bizonytalan tájolás (gyenge vagy kétértelmű illeszkedés)")
 
 
@@ -631,6 +632,229 @@ def refine_ecc(L, cx, cy, R, eph, theta, mirror, target_R=420, hp=0.06):
         return None, info
     return Hm, info
 
+
+# ------------------------------------------------- fizikai finomítás (libráció + lencsetorzítás) ---
+def _limb_points(L, cx, cy, R, step=2.0, tol=0.03):
+    """A megvilágított perem élpontjai (sugárirányban a legmeredekebb hely), robusztusan szűrve."""
+    a = np.radians(np.arange(0, 360, step))
+    r = np.arange((1 - 2 * tol) * R, (1 + 2 * tol) * R, 0.5)
+    xs = (cx + r[None] * np.cos(a[:, None])).astype(np.float32)
+    ys = (cy + r[None] * np.sin(a[:, None])).astype(np.float32)
+    sm = cv2.GaussianBlur(L.astype(np.float32), (0, 0), max(1.0, 0.002 * R))
+    v = cv2.remap(sm, xs, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=-1)
+    g = -np.gradient(v, axis=1)
+    g[cv2.dilate((v < 0).astype(np.uint8), np.ones((1, 9), np.uint8)) > 0] = 0
+    i = g.argmax(1)
+    k = np.arange(len(a))
+    gm = g[k, i]
+    ok = (gm > 0.35 * np.percentile(gm, 85)) & (i > 4) & (i < len(r) - 5) & (np.abs(r[i] / R - 1) < tol)
+    # a szomszédokhoz képest kiugró sugár (hegy, terminátor) kimarad
+    med = np.array([np.median(r[i][np.arange(j - 3, j + 4) % len(a)]) for j in k])
+    ok &= np.abs(r[i] - med) < 0.004 * R
+    return np.stack([xs[k, i], ys[k, i]], 1)[ok].astype(np.float64)
+
+
+_PHYS_X = np.array([1.0, 1.0, 1.0, 0.01, 0.01, 0.01, 0.03, 0.2, 0.2])      # paraméter-léptékek
+
+
+def phys_map(p, V, c0, S):
+    """Holdtest-egységvektorok -> kép. p: l, b, theta, (cx, cy, R)/S a torzítatlan síkon, k1, a torzítás
+    középpontja (dx, dy)/S a kép közepéhez (c0) képest. Radiális modell: w -> w (1 + k1 |w|^2)."""
+    _, rgt, up = _view_basis(p[0], p[1])
+    c, s = math.cos(math.radians(p[2])), math.sin(math.radians(p[2]))
+    x, y = V @ rgt, V @ up
+    u = np.stack([p[3] + (c * x + s * y) * p[5], p[4] - (-s * x + c * y) * p[5]], 1)
+    return _phys_dist(p, u) * S + c0
+
+
+def _phys_dist(p, u):
+    w = u - p[7:9]
+    return p[7:9] + w * (1 + p[6] * (w * w).sum(1)[:, None])
+
+
+def _phys_limb_res(p, lp):
+    """A mért perempontok előjeles távolsága a modell peremétől (S egységben)."""
+    q = lp.copy()
+    for _ in range(8):                                                       # a torzítás inverze
+        w = q - p[7:9]
+        q = p[7:9] + (lp - p[7:9]) / (1 + p[6] * (w * w).sum(1)[:, None])
+    d = q - p[3:5]
+    r = np.hypot(d[:, 0], d[:, 1])
+    w2 = ((q - p[7:9]) ** 2).sum(1)
+    return (r - p[5]) * (1 + 2 * p[6] * w2)
+
+
+def refine_physical(L, cx, cy, R, eph, theta, mirror, target_R=500, search=0.12, lib_tol=0.8):
+    """Fizikai modell illesztése: libráció (az efemeriszhez kötve, a helyi parallaxis ~1°), elforgatás,
+    korong és radiális lencsetorzítás (szabad középponttal). Adat: a megvilágított perem pontjai és a
+    katalógus-kráterek NCC-térképei EGYÜTT (nem egyenkénti csúcsok: a hamis egyezés nem dönt).
+    Visszaad: (függvény: [(lat, lon)] -> Nx2 képpont, vagy None, info)."""
+    sc = min(1.0, target_R / R)
+    Ls = cv2.resize(L.astype(np.float32), None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+    if mirror:                                                               # tükörkép: a modell sima képet lát
+        Ls = Ls[:, ::-1].copy()
+    H, W = Ls.shape
+    x0 = (W - 1 - cx * sc) if mirror else cx * sc
+    y0, S = cy * sc, R * sc
+    c0 = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
+    lp = _limb_points(Ls, x0, y0, S)
+    info = dict(limb_points=len(lp))
+    if len(lp) < 25:
+        info["msg"] = "kevés perempont"
+        return None, info
+    lp = (lp - c0) / S
+    # NCC-térképek
+    cat = {f[0]: f for f in FEATURES}
+    V, maps, org, names, wt = [], [], [], [], []
+    floor = 0.02 * float(np.percentile(Ls, 99))
+
+    def detail(a, half):
+        """Log-fényesség sávszűrve: a kráter-árnyalás arányként jelenik meg, a fényesség-lejtés kiesik."""
+        a = np.log(np.maximum(cv2.GaussianBlur(a.astype(np.float32), (0, 0), 1.0), floor))
+        return a - cv2.GaussianBlur(a, (0, 0), 0.6 * half)
+
+    sr = int(search * S)
+    for it in locate([f for f in FEATURES if f[4] == "C"], x0, y0, S, eph, theta, False):
+        if it["mu"] < 0.3 or it["mu0"] < 0.03 or it["size_px"] * it["mu"] < 7:
+            continue
+        _, la, lo, dkm, _ = cat[it["name"]]
+        t = crater_template(la, lo, dkm, S, eph, theta, False)
+        if t is None or t[0].std() < 1e-3:
+            continue
+        tpl, half = t
+        x, y = int(round(it["x"])), int(round(it["y"]))
+        pad = half + sr
+        win = cv2.copyMakeBorder(Ls, pad, pad, pad, pad, cv2.BORDER_REPLICATE)[y:y + 2 * pad + 1, x:x + 2 * pad + 1]
+        if win.shape != (2 * pad + 1, 2 * pad + 1):
+            continue
+        m = cv2.matchTemplate(detail(win, half), detail(tpl, half), cv2.TM_CCOEFF_NORMED)
+        V.append(_vec(la, lo))
+        maps.append(np.nan_to_num(m).astype(np.float32))
+        wt.append(1.05 - min(1.0, it["mu0"]))                                # alacsony nap: erős domborzat
+        org.append((x - sr, y - sr))
+        names.append(it["name"])
+    info["craters"] = len(V)
+    if len(V) < 8:
+        info["msg"] = "kevés mérhető kráter"
+        return None, info
+    V, org, wt = np.array(V), np.array(org, float), np.array(wt)
+    n = len(V)
+    wt = wt / wt.mean()
+
+    # kráterenként a legjobb néhány csúcs, a saját térkép zajához mért erősséggel (z): a kis sablonok
+    # véletlenül is adnak magas NCC-t, az abszolút érték félrevezet
+    K = 6
+    pk, pz = np.zeros((n, K, 2)), np.zeros((n, K))
+    for i, m in enumerate(maps):
+        q = cv2.GaussianBlur(m, (0, 0), 1.0)
+        z = (q - q.mean()) / (q.std() + 1e-9)
+        for k in range(K):
+            _, mx, _, ml = cv2.minMaxLoc(z)
+            pk[i, k], pz[i, k] = np.array(ml) + org[i], max(0.0, mx - 2.0)
+            cv2.circle(z, ml, max(3, int(0.012 * S)), -9.0, -1)
+
+    def sample(sig, P):
+        """Szavazat kráterenként: a jóslathoz közeli legerősebb csúcs, sig (px) tűréssel."""
+        d2 = ((pk - P[:, None]) ** 2).sum(2)
+        return (pz * np.exp(-0.5 * d2 / sig ** 2)).max(1)
+
+    p0 = np.array([eph["l"], eph["b"], theta, (x0 - c0[0]) / S, (y0 - c0[1]) / S, 1.0, 0.0, 0.0, 0.0])
+
+    def prior(p):
+        return np.array([(p[0] - p0[0]) / lib_tol, (p[1] - p0[1]) / lib_tol, p[6] / 0.08, p[7] / 0.3, p[8] / 0.3])
+
+    def rigid(p):
+        """cx, cy, R a peremre illesztve, a többi paraméter rögzített."""
+        p = p.copy()
+        for _ in range(6):
+            r = _phys_limb_res(p, lp)
+            J = np.stack([(_phys_limb_res(p + h * np.eye(9)[k], lp) - r) / h for k in (3, 4, 5) for h in (1e-4,)], 1)
+            w = 1 / np.maximum(1, np.abs(r) / 0.004)
+            p[3:6] -= np.linalg.lstsq(J * w[:, None], r * w, rcond=None)[0]
+        return p
+
+    def total(p, ms):
+        lr = np.abs(_phys_limb_res(p, lp)) / 0.003
+        hub = np.where(lr < 1, 0.5 * lr * lr, lr - 0.5).mean()
+        return float((wt * sample(ms, phys_map(p, V, c0, S))).sum() - 0.05 * n * hub - 0.25 * (prior(p) ** 2).sum())
+
+    # durva keresés: elforgatás x k1 x középpont, a perem mindig illesztve
+    ms = 0.020 * S
+    cand = []
+    for k1 in (-0.04, 0.0, 0.04, 0.08, 0.12):
+        cs = (0.0,) if k1 == 0 else (-0.4, -0.2, 0.0, 0.2, 0.4)
+        for dx in cs:
+            for dy in cs:
+                pr = rigid(np.r_[p0[:6], k1, dx, dy])
+                for dt in np.arange(-6, 6.1, 0.75):
+                    p = pr.copy()
+                    p[2] += dt
+                    cand.append((total(p, ms), len(cand), p))
+    cand.sort(reverse=True)
+
+    def climb(p, ms, step, iters):
+        """Mintakereső hegymászás tanult irányokkal (Powell-szerű), deriválás nélkül."""
+        best = total(p, ms)
+        st = step * _PHYS_X
+        dirs = [np.eye(9)[k] * st for k in range(9)]
+        for _ in range(iters):
+            pb, b0 = p.copy(), best
+            for d in dirs:
+                for sg in (1, -1):
+                    t = 1.0
+                    while t < 9:
+                        v = total(p + sg * t * d, ms)
+                        if v <= best:
+                            break
+                        p, best = p + sg * t * d, v
+                        t *= 2
+            mv = p - pb
+            if best - b0 < 1e-3:
+                dirs = [0.5 * d for d in dirs]
+                if np.abs(dirs[0][0]) < 0.02 * step:
+                    break
+            elif np.abs(mv).max() > 0:
+                dirs = dirs[:9] + [mv]
+        return p, best
+
+    tops = []
+    for _, _, p in cand[:200]:                                                # eltérő kiindulók
+        if all(np.abs((p - q) / _PHYS_X)[[2, 6, 7, 8]].max() > 0.9 for q in tops):
+            tops.append(p)
+        if len(tops) == 4:
+            break
+    ms2 = 0.010 * S
+    runs = [climb(climb(p, ms, 0.7, 20)[0], ms2, 0.4, 25) for p in tops]
+    p = max(runs, key=lambda t: t[1])[0]
+    ms3 = 0.005 * S
+    p, _ = climb(p, ms3, 0.25, 40)
+    P = phys_map(p, V, c0, S)
+    # ellenőrzés: a helyi csúcsok mekkora hányada esik a jóslat 0,012 R-es körébe, és véletlenül hány esne
+    rad = 0.012 * S
+    dev = np.hypot(*(pk[:, 0] - P).T)                                        # csak a legerősebb csúcs számít
+    inl = dev < rad
+    hit = int(inl.sum())
+    chance = n * math.pi * rad ** 2 / (2 * sr + 1) ** 2                       # véletlen találatok várható száma
+    lr = _phys_limb_res(p, lp)
+    info.update(inliers=hit, chance=round(chance, 2), matched=[nm for nm, k in zip(names, inl) if k],
+                inlier_rms_px=round(float(np.sqrt((dev[inl] ** 2).mean())) / sc, 1) if hit else None,
+                limb_rms_px=round(float(np.sqrt(np.mean(np.minimum(np.abs(lr), 0.01) ** 2))) * S / sc, 1),
+                k1=round(float(p[6]), 4), k1_center=[round(float(v), 3) for v in p[7:9]],
+                libration=[round(float(p[0]), 2), round(float(p[1]), 2)], theta=round(float(p[2]), 2),
+                score=round(total(p, ms3), 2))
+    # a véletlen találatok várható száma ~0,1-0,4: 5-6 egyezés már nem lehet véletlen
+    if hit < 4.5 + 3 * chance or abs(p[6]) > 0.2 or max(abs(p[0] - p0[0]), abs(p[1] - p0[1])) > 3 * lib_tol:
+        info["msg"] = "nincs elég egyező kráter, elvetve"
+        return None, info
+
+    def apply(latlon):
+        q = phys_map(p, np.array([_vec(a, o) for a, o in latlon]), c0, S)
+        if mirror:
+            q[:, 0] = W - 1 - q[:, 0]
+        return (q + 0.5) / sc - 0.5
+    return apply, info
+
+
 def label_image(img_bgr01, mask, when, lum=None):
     """Teljes folyamat egy kész (0..1 float) képen. Visszaad: (8 bites feliratozott kép vagy None, info)."""
     from .sharpen import _limb_geom
@@ -659,6 +883,27 @@ def label_image(img_bgr01, mask, when, lum=None):
     else:
         eph = ephemeris(when)
         o = orient(L, cx, cy, R, eph)
+    lib_tol = 0.8 if when else 4.0
+    phys = None
+    if not o["ok"] and o.get("alt") and o["corr"] > 0.35:
+        # két, közel egyforma tájolás: a kráterek döntenek. Csak akkor fogadjuk el, ha pontosan az egyik
+        # igazolható, vagy az egyik legalább kétszer annyi krátert talál el
+        c2 = []
+        for h in (o, o["alt"]):
+            best = (0, None, {}, h)
+            for dt in (0.0, -10.0, 10.0):                    # fényudvar/beégés 10-15°-ot is elvihet
+                h1 = dict(h, theta=(h["theta"] + dt) % 360.0)
+                fm, ri = refine_physical(L, cx, cy, R, eph, h1["theta"], h1["mirror"], lib_tol=lib_tol)
+                if fm and ri["inliers"] > best[0]:
+                    best = (ri["inliers"], fm, ri, h1)
+                if best[0] >= 10:
+                    break
+            c2.append(best)
+        c2.sort(key=lambda t: -t[0])
+        if c2[0][0] >= 2 * max(1, c2[1][0]):
+            phys = c2[0][1:3]
+            o = dict(o, theta=c2[0][3]["theta"], mirror=c2[0][3]["mirror"], ok=True,
+                     msg="kétértelmű tájolás, a kráterek döntöttek (%d : %d)" % (c2[0][0], c2[1][0]))
     info = dict(time_utc=when.strftime("%Y-%m-%d %H:%M:%S") if when else None, libration_l=round(eph["l"], 2),
                 libration_b=round(eph["b"], 2), sun_l0=round(eph["l0"], 2), sun_b0=round(eph["b0"], 2),
                 illuminated=round(eph["illuminated"], 3), limb=dict(cx=round(cx, 1), cy=round(cy, 1), R=round(R, 1)),
@@ -669,8 +914,21 @@ def label_image(img_bgr01, mask, when, lum=None):
     if base.ndim == 2:
         base = cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
     items = locate(FEATURES, cx, cy, R, eph, o["theta"], o["mirror"])
-    A, rinfo = refine_ecc(L, cx, cy, R, eph, o["theta"], o["mirror"])
-    info["refine"] = rinfo
+    # elsőként a fizikai modell (perem + kráterek + lencsetorzítás); ha nem igazolható, a homográfia
+    fmap, rinfo = phys or refine_physical(L, cx, cy, R, eph, o["theta"], o["mirror"], lib_tol=lib_tol)
+    info["refine"] = dict(method="fizikai", **rinfo)
+    A = None
+    if fmap is not None:
+        cat = {f[0]: f for f in FEATURES}
+        for it, q in zip(items, fmap([cat[it["name"]][1:3] for it in items])):
+            it["x"], it["y"] = float(q[0]), float(q[1])
+    elif o["corr"] < 0.5:
+        # gyenge tájolás ÉS a kráterek sem igazolják: téves nevek helyett inkább semmi
+        info.update(ok=False, msg="gyenge tájolás, amelyet a kráterek nem igazolnak")
+        return None, info
+    else:
+        A, einfo = refine_ecc(L, cx, cy, R, eph, o["theta"], o["mirror"])
+        info["refine"] = dict(method="homografia" if A is not None else "nincs", fizikai=rinfo, **einfo)
     if A is not None:
         for it in items:
             q = A @ np.array([it["x"], it["y"], 1.0])

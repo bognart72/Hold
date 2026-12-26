@@ -273,6 +273,34 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.10.1 – pontosabb feliratok: libráció + lencsetorzítás modell
+
+A v0.10 homográfiája a h001-en 7%-kal összenyomta a korongot, pedig a megvilágított perem 160°-on át
+néhány px-en belül kör. 11 kézzel bemért kráteren a hibája 19,9 px RMS (max. 34) volt; a korábban
+közölt ~14 px csak 5 ponton készült, és túl kedvező volt. A valódi ok a **sugárirányú (párnás)
+lencsetorzítás**: a korong belseje a peremhez képest elcsúszik.
+
+- **Modell:** libráció (az efemeriszhez kötve, a helyi parallaxis miatt ~1° szabadsággal), elforgatás,
+  korong és radiális torzítás szabad középponttal.
+- **Adat:** a megvilágított perem pontjai és ~50 kráter sablonillesztése együtt. Kráterenként a 6 legjobb
+  csúcs szavaz, így egy hamis egyezés nem rántja el az eredményt.
+- **Önellenőrzés:** csak akkor fogadja el, ha legalább 5–6 kráter legerősebb csúcsa a jósolt helyre
+  (0,012 R-en belül) esik. Véletlenül 0,1–0,4 ilyen várható.
+- **Gyenge tájolás:** 0,5 alatti korrelációnál kráter-igazolás nélkül nincs felirat.
+- **Kétértelmű tájolás:** ha két elforgatás/tükrözés közel egyforma, a kráterek döntenek.
+
+| felvétel | egyező kráter | k1 | megjegyzés |
+|---|---|---|---|
+| h001 (videó) | 10 | 0,077 | kézi pontokon 19,9 → **8,2 px** RMS, max. 34 → 18 px |
+| 2025-12-30 (fotók) | 10 | 0,075 | |
+| 2025-06-05 (fotók) | 15 | 0,049 | eddig felirat nélkül maradt (kétértelmű tájolás, 15 : 0) |
+| beegett2 (videó) | 10 | 0,080 | eddig felirat nélkül maradt (10 : 0) |
+| 2026-01-12 (sarló, időpont nélkül) | 5 (14-ből) | 0,050 | |
+| beegett (telihold) | 2 | – | nem igazolható → homográfia |
+
+A k1 minden igazolt felvételen pozitív (0,05–0,08), tehát a kész stack is őriz párnás torzítást, amelyet
+a vándorlásból dolgozó önkalibráció nem lát. A stack geometriáját ez a változat **nem** módosítja.
+
 ## v0.10 – holdfelszíni alakzatok automatikus feliratozása (`_feliratozott`)
 
 Holdnál egy további kép is készül, `*_feliratozott.png` néven. A kiegyenlített élesített képre (`_kiegyenlitett_elesitett`) kerülnek rá a
@@ -287,17 +315,16 @@ Lépései:
 2. **Tájolás:** a Hold elforgatását és egy esetleges tükrözést keresi meg, mert alt-az távcsőnél és
    telefonnál ez tetszőleges. A peremkörből és egy modellképből dolgozik: tengerek albedója ×
    megvilágítás. A korrelációs csúcs legyen erős és egyértelmű, különben nincs felirat.
-3. **Perspektív finomítás:** a ferde telefon miatt a stack a referencia-kocka perspektívájában van,
-   így a korong nem pontos kör. Emiatt a feliratok eleinte ~75 px-re (0,075 R) elcsúsztak. A
-   tengerekből és a kráterek árnyalt domborzatából renderelt modellkép homográfiás ECC-illesztése ezt
-   kijavítja: a h001-en Copernicus (−2, 0) px, Plato (4, 12) px.
+3. **Finomítás fizikai modellel (v0.10.1):** lásd lent. Ha a kráterek nem igazolják (telihold,
+   gyenge kép), a korábbi homográfiás ECC-illesztés a tartalék.
 4. **Felirat:** csak a megvilágított, Föld felé néző alakzatok kapnak nevet. A híresebbek
    (Tycho, Copernicus, Plato…) elsőbbséget kapnak, a feliratok nem fedik egymást.
 
 | eset | eredmény |
 |---|---|
-| teljes vagy gibbous korong, időponttal | a feliratok ~5–15 px-en belül a helyükön |
-| időpont nélkül (pl. metaadat nélküli kép) | működik, a Nap iránya a képből jön; pontatlanabb (~0,05 R) |
+| sarló–gibbous korong, időponttal | fizikai modell; h001: 8,2 px RMS 11 kézzel mért ponton (R = 992 px) |
+| telihold (nincs kráterárnyék) | homográfiás tartalék, pontatlanabb (h001-en ez 19,9 px RMS) |
+| időpont nélkül (pl. metaadat nélküli kép) | működik, a Nap iránya a képből jön; ha a kráterek nem igazolják, pontatlanabb (~0,05 R) |
 | közeli felvétel (a korongnak < 60%-a látszik) | **nincs felirat**: a tájolás így nem megbízható, téves név helyett inkább semmi |
 
 Kikapcsolás: `--no-feliratozas`. A grafikus felületen jelölőnégyzet is van rá. Utólag bármely

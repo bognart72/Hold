@@ -72,6 +72,7 @@ class Config:
     processes: bool = True         # AP-mérés külön folyamatokban (GIL nélkül, valódi párhuzamosság)
     feliratozas: bool = True       # külön _feliratozott kép: holdfelszíni alakzatok neve (Hold)
     ido: str = ""                  # felvétel ideje kézzel (ha a metaadatból nem olvasható)
+    geometria: bool = False        # sugárirányú torzításmodell a polinom helyett: a Hold arányai is helyesek (Hold)
     kiegyenlites: bool = True      # külön _kiegyenlitett kép: kivilágosítás + színegyensúly (Hold)
     stretch: bool = False          # automatikus széthúzás (alapból KI: a fényesség = a bemenetével)
     sigma_clip: float = 2.5        # pixelenkénti kiugróérték-szűrés a stackben (0 = ki; mért alap: 2.5)
@@ -591,7 +592,21 @@ def run(inp, outdir, cfg: Config = Config()):
             xr = p[o] + off                                   # teljes ref-képkocka koordináta
             xk = maps[i].points(p[o] + sh0[k][o][:, ::-1])    # képkocka-koordináta
             corr.append((xr, xk))
-        dist, dinfo = distmod.calibrate(corr, W, H, deg=cfg.dist_deg)
+        dist = None
+        if cfg.geometria and not sun:
+            lf = sharpmod.fit_limb(ref_mask)
+            if lf is None:
+                dinfo = dict(enabled=False, msg="a perem nem mérhető")
+            else:
+                dist, dinfo = distmod.calibrate_radial(corr, W, H, (lf[0] + off[0], lf[1] + off[1]), lf[2])
+            _log("geometria: " + (f"sugárirányú torzítás k1={dinfo['k1']:+.3f} (két független félből "
+                                  f"{dinfo['k1_halves'][0]:+.3f} / {dinfo['k1_halves'][1]:+.3f})" if dist is not None
+                                  else f"{dinfo['msg']}; marad a polinomos kalibráció"), t0)
+        if dist is None:
+            geo_info = dinfo if cfg.geometria else None
+            dist, dinfo = distmod.calibrate(corr, W, H, deg=cfg.dist_deg)
+            if geo_info is not None:
+                dinfo["geometria"] = geo_info
         if dist is not None:
             dist.dense_D()  # a sűrű D-táblázat egyszer, előre (a szálak ne számolják párhuzamosan)
             ys, xs = np.nonzero(geo.erode(ref_mask, 20))
@@ -603,8 +618,9 @@ def run(inp, outdir, cfg: Config = Config()):
             dinfo["max_shift_moon_px"] = distmod.max_shift_in(dist, fm)
             cv2.imwrite(os.path.join(outdir, "_torzitas_mezo.png"), distmod.draw_field(dist, W, H, fm))
             _log(f"torzítás: {dinfo['frames']} kocka, {dinfo['points']} pontpár; maradék rms "
-                 f"{dinfo['rms_before']:.2f} -> {dinfo['rms_after']:.2f} px (medián {dinfo['median_before']:.2f} -> "
-                 f"{dinfo['median_after']:.2f}); max korrekció a Hold területén {dinfo['max_shift_moon_px']:.1f} px", t0)
+                 f"{dinfo['rms_before']:.2f} -> {dinfo['rms_after']:.2f} px"
+                 + (f" (medián {dinfo['median_before']:.2f} -> {dinfo['median_after']:.2f})"
+                    if "median_before" in dinfo else "") + f"; max korrekció a Hold területén {dinfo['max_shift_moon_px']:.1f} px", t0)
             ref0, ref_mask, aps, step = build_reference()
             _log(f"referencia torzítatlan térben újraépítve; AP-rács: {len(aps)} pont", t0)
         else:
@@ -948,6 +964,12 @@ def run(inp, outdir, cfg: Config = Config()):
             psf, pmap, pinfo = sharpmod.limb_psf_map(sharpmod.lum(lin), cm)
         else:
             psf = sharpmod.limb_psf_sigma(sharpmod.lum(lin), cm)
+        if psf is not None and isinstance(dist, distmod.RadialDistortion):
+            org_ = (cv["off"][0] + x0 / cfg.drizzle, cv["off"][1] + y0 / cfg.drizzle)
+            pmap = sharpmod.geometry_psf_map(sharpmod.lum(lin), cm, dist, org_, cfg.drizzle, psf, pmap)
+            vals = pmap[cm] if pmap is not None else np.array([psf])
+            _log(f"élesítés: a PSF a lencsemodell helyi nagyításával átszámítva, a korongon "
+                 f"{vals.min():.2f}–{vals.max():.2f} px", t0)
         if psf is not None:
             sp = dict(sharpmod.AUTO, strength=float(np.clip(cfg.deconv_strength, 0, 1)))
             sharp_fn = lambda im_, sp=sp, psf=psf, pmap=pmap: sharpmod.apply(im_, sp, psf, cm, psf_map=pmap)

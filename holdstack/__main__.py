@@ -70,6 +70,9 @@ def main():
                    help="ne készüljön _feliratozott (holdfelszíni alakzatok nevével ellátott) kép")
     p.add_argument("--ido", default="", help="a felvétel ideje, ha a metaadatból nem olvasható "
                    "(helyi idő: \"2026-12-24 20:15\", vagy ISO időzónával)")
+    p.add_argument("--geometria", action="store_true",
+                   help="sugárirányú lencsetorzítás-modell a polinom helyett, a Hold vándorlásából mérve: "
+                        "a Hold arányai is helyesek (Hold; ha nem mérhető, marad a polinom)")
     p.add_argument("--no-kiegyenlites", dest="kiegyenlites", action="store_false",
                    help="ne készüljön a normalizált ág (_kiegyenlitett_stack/_elesitett/_wavelet/_mineral)")
     p.add_argument("--no-psf-helyfuggo", dest="psf_helyfuggo", action="store_false",
@@ -152,7 +155,7 @@ def _config(a, v, sharpen):
                  target="sun" if a.target in ("sun", "nap") else "moon", dust=a.dust,
                  sun_enhance=not a.no_sun_enhance, sun_detail=not a.no_sun_detail, facula_gain=a.facula,
                  sharpen_mode=a.sharpen_mode, deconv_strength=a.deconv_strength,
-                 psf_helyfuggo=a.psf_helyfuggo, kiegyenlites=a.kiegyenlites, feliratozas=a.feliratozas, ido=a.ido,
+                 psf_helyfuggo=a.psf_helyfuggo, kiegyenlites=a.kiegyenlites, feliratozas=a.feliratozas, geometria=a.geometria, ido=a.ido,
                  **_extra(a))
 
 

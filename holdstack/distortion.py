@@ -322,6 +322,113 @@ def calibrate(corr, W, H, deg=3, ridge=1e-4, max_pts=600, seed=0):
     return dist, info
 
 
+class RadialDistortion(Distortion):
+    """Sugárirányú (párnás/hordó) lencsetorzítás: v = c + w (1 + k1 |w|^2) S, w = (u - c) / (S m).
+    u: torzítatlan, v: szenzor-koordináta. Az `m` nagyítás a Hold méretét tartja meg a vásznon.
+    Ugyanaz a felület, mint a Distortion-é (U: szenzor -> torzítatlan, D: torzítatlan -> szenzor)."""
+    CLAMP = 4.0                 # ezen a |w|^2-en túl (a kép sarkai) a korrekció nem nő tovább
+
+    def __init__(self, k1, center, S, W, H, mag=1.0):
+        super().__init__(np.zeros(2 * len(_terms(2))), 2, W, H)
+        self.k1, self.c, self.S, self.mag = float(k1), np.asarray(center, float), float(S), float(mag)
+
+    def _fwd(self, ux, uy):
+        wx, wy = (ux - self.c[0]) / (self.S * self.mag), (uy - self.c[1]) / (self.S * self.mag)
+        f = (1 + self.k1 * np.minimum(wx * wx + wy * wy, self.CLAMP)) * self.S
+        return self.c[0] + wx * f, self.c[1] + wy * f
+
+    def _delta(self, x, y):
+        vx, vy = (x - self.c[0]) / self.S, (y - self.c[1]) / self.S
+        r2 = vx * vx + vy * vy
+        t = np.ones_like(np.asarray(r2, np.float64))
+        for _ in range(30):                                   # w = v t;  t = 1 / (1 + k1 |v|^2 t^2)
+            t = 0.5 * (t + 1 / (1 + self.k1 * np.minimum(r2 * t * t, self.CLAMP)))
+        s = t * self.mag - 1
+        return vx * self.S * s, vy * self.S * s
+
+    def D(self, pts, iters=12):
+        return np.stack(self._fwd(pts[:, 0].astype(np.float64), pts[:, 1].astype(np.float64)), 1)
+
+    def D_xy(self, ux, uy, iters=12):
+        return self._fwd(ux, uy)
+
+    def dense_D(self):
+        if self._dmap is None:
+            P = int(0.06 * max(self.W, self.H))
+            ys, xs = np.mgrid[-P:self.H + P, -P:self.W + P].astype(np.float64)
+            x, y = self._fwd(xs, ys)
+            self._dmap = (x.astype(np.float32), y.astype(np.float32), P)
+        return self._dmap
+
+    def local_scale(self, ux, uy):
+        """Szenzor-px / vászon-px a (ux, uy) torzítatlan helyen: (sugárirányú, érintőirányú)."""
+        a = self.S * self.mag
+        r2 = np.minimum(((ux - self.c[0]) / a) ** 2 + ((uy - self.c[1]) / a) ** 2, self.CLAMP)
+        return (1 + 3 * self.k1 * r2) / self.mag, (1 + self.k1 * r2) / self.mag
+
+    def to_dict(self):
+        return dict(model="radialis", k1=self.k1, center=self.c.tolist(), radius_px=self.S, magnification=self.mag)
+
+
+def _homography_residual(A, B, m, S):
+    """A legjobb A -> B homográfia maradéka px-ben (lineáris, normált megoldás; gyors)."""
+    X, Y = (A - m) / S, (B - m) / S
+    P = np.c_[X, np.ones(len(X))]
+    z = np.zeros_like(P)
+    M = np.r_[np.c_[P, z, -Y[:, :1] * X], np.c_[z, P, -Y[:, 1:] * X]]
+    h = np.linalg.lstsq(M, np.r_[Y[:, 0], Y[:, 1]], rcond=None)[0]
+    Z = P @ np.r_[h, 1.0].reshape(3, 3).T
+    return ((Z[:, :2] / Z[:, 2:] - Y) * S).ravel()
+
+
+def calibrate_radial(corr, W, H, center, R, max_pts=200, seed=0):
+    """Radiális torzítás a Hold vándorlásából: a szenzorhoz kötött torzítás a mozgó Holdat
+    kockánként másképp torzítja, így a kockák közti homográfia maradéka megadja k1-et.
+    corr: mint a calibrate-nél; center, R: a Hold közepe és sugara a referencia-kockán (px).
+    A középpontot a mérés gyengén köti meg, ezért a kép közepéhez lágyan kötött.
+    Visszaad: (RadialDistortion | None, info)."""
+    rng = np.random.default_rng(seed)
+    data = []
+    for xr, xk in corr:
+        if len(xr) < 30:
+            continue
+        s = rng.choice(len(xr), min(max_pts, len(xr)), replace=False)
+        data.append((np.asarray(xr, np.float64)[s], np.asarray(xk, np.float64)[s]))
+    if len(data) < 6:
+        return None, dict(enabled=False, model="radialis", msg="kevés képkocka megfelelő pontpárokkal")
+    c0 = np.array([W / 2.0, H / 2.0])
+
+    def res(z, frames):
+        d = RadialDistortion(z[0], c0 + z[1:] * R, R, W, H)
+        return np.concatenate([_homography_residual(d.U(a), d.U(b), c0, R) for a, b in frames])
+
+    def fit(frames, z0=(0.03, 0.0, 0.0)):
+        return least_squares(lambda z: np.r_[res(z, frames), 30.0 * z[1:]], z0, loss="huber", f_scale=1.0,
+                             x_scale=[0.02, 0.1, 0.1], diff_step=1e-3, max_nfev=25,
+                             bounds=([-0.07, -0.6, -0.6], [0.25, 0.6, 0.6])).x
+
+    z = fit(data)
+    half = [float(fit(data[k::2], z)[0]) for k in (0, 1)]       # két független fél: megismételhető-e
+    rms = lambda r: float(np.sqrt(np.mean(np.minimum(r ** 2, 9.0))))
+    r0, r1 = rms(res(np.zeros(3), data)), rms(res(z, data))
+    k1, c = float(z[0]), c0 + z[1:] * R
+    probe = RadialDistortion(k1, c, R, W, H)
+    ang = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    limb = np.asarray(center, float) + R * np.stack([np.cos(ang), np.sin(ang)], 1)
+    ul = probe.U(limb)
+    mag = float(R / np.mean(np.hypot(*(ul - ul.mean(0)).T)))     # a korong mérete megmarad
+    dist = RadialDistortion(k1, c, R, W, H, mag=mag)
+    info = dict(enabled=True, frames=len(data), points=int(sum(len(d[0]) for d in data)), rms_before=r0, rms_after=r1,
+                k1_halves=half, **dist.to_dict(), msg="ok")
+    if not (r1 < 0.95 * r0):
+        info.update(enabled=False, msg="a radiális modell nem javított érdemben (kevés vándorlás?)")
+        return None, info
+    if abs(half[0] - half[1]) > max(0.03, 0.5 * abs(k1)):
+        info.update(enabled=False, msg="a radiális torzítás mérése nem megismételhető")
+        return None, info
+    return dist, info
+
+
 def frame_homography(dist, H_dist, pts_ref):
     """A torzított terű H (ref->frame) átírása torzítatlan terű G-re a Hold mintapontjain."""
     xk = cv2.perspectiveTransform(pts_ref.astype(np.float64)[None], H_dist)[0]

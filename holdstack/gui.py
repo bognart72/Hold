@@ -126,6 +126,7 @@ class App(tk.Tk):
                 ("psf_hf", "Helyfüggő élesítés (PSF szektoronként a peremből)", True),
                 ("kiegy", "Normalizált ág is: fényesség + színhőmérséklet, rajta élesítés/wavelet/mineral", True),
                 ("felirat", "Feliratozott kép: holdfelszíni alakzatok neve (_feliratozott)", True),
+                ("geometria", "Valódi Hold-arányok: sugárirányú lencsetorzítás-modell (Hold)", False),
                 ("stretch", "Automatikus széthúzás (alapból ki – beéghet)", False)], start=11):
             v = tk.BooleanVar(value=default)
             ttk.Checkbutton(opt, text=text, variable=v).grid(row=r, column=0, columnspan=3, sticky="w")
@@ -251,6 +252,7 @@ class App(tk.Tk):
         self.flags["psf_hf"].set(True)
         self.flags["kiegy"].set(True)
         self.flags["felirat"].set(True)
+        self.flags["geometria"].set(False)
         self.flags["trial"].set(False)
         self.flags["sigma"].set(True)
         self.flags["linearize"].set(False)
@@ -377,6 +379,7 @@ class App(tk.Tk):
         if not f.get("psf_hf", True): a.append("--no-psf-helyfuggo")
         if not f.get("kiegy", True): a.append("--no-kiegyenlites")
         if not f.get("felirat", True): a.append("--no-feliratozas")
+        if f.get("geometria"): a.append("--geometria")
         if not f.get("sigma", True): a.append("--no-sigma-clip")
         if f.get("linearize"): a += ["--linearize-gamma", "2.2"]
         if f.get("ecc_warm"): a.append("--ecc-warm")

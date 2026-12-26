@@ -273,6 +273,36 @@ A teljes képen mérve, alap (64 px, 20%) és kalibrált (24 px, 20%) összevet�
 - A videón a seeing apró léptékben torzít, ezt a kis AP-box jobban követi. A kiterjesztés itt kellett: a 24 px-es box a kiinduló listában nem is szerepelt.
 - **Ára:** ötször annyi AP. Ezért készült a v0.5 (lent).
 
+## v0.11 – valódi Hold-arányok: sugárirányú lencsetorzítás (`--geometria`, alapból ki)
+
+A telefon és az okulár párnásan torzít: a korong széle a közepéhez képest megnyúlik. A korábbi polinomos
+önkalibráció ezt csak részben, torz alakban javította: a kézzel bemért kráterek 20,6 px-re maradtak a
+valódi Hold-gömbtől, míg a javítatlan kockán 18,0 px-re voltak.
+
+- **Mérés:** a torzítás a szenzorhoz kötött, ezért a vándorló Holdat kockánként másképp torzítja. A kockák
+  közti homográfia maradéka adja meg k1-et és a középpontot. Kráterkatalógus nem kell hozzá, teliholdnál
+  is működik.
+- **Önellenőrzés:** csak akkor lép életbe, ha a maradékot legalább 5%-kal csökkenti, és két független
+  kockafél ugyanazt a k1-et adja. Különben marad a polinom.
+- **Alkalmazás:** a stackelés egyetlen interpolációjában; a korong mérete megmarad.
+- **Élesítés:** a PSF-et a peremen mérjük, a javítás viszont a peremet összehúzza, a közepet nagyítja.
+  A PSF ezért a lencsemodell helyi nagyításával átszámítva jut a korong belsejére.
+
+| h001 | polinom (alap) | `--geometria` |
+|---|---|---|
+| kockák közti maradék | 0,51 px | **0,43 px** |
+| kráterek eltérése a gömbmodelltől (11 kézzel mért pont, RMS) | 20,6 px | **8,3 px** |
+| a kész képen maradt k1 (a kráterekből mérve) | 0,069 | **0,003** |
+| a stack finom részletei | 1,00 | 1,00 |
+| az élesített kép finom részletei | 1,00 | 1,05 |
+
+A beegett videón (telihold) a kockák közti maradék 0,75 → 0,54 px (a polinom itt nem lépett életbe), a stack
+finom részletei 1,00, az élesített képéi 0,96 az eredetihez képest. Az alakot itt kráterekkel nem lehetett
+ellenőrizni, mert teliholdnál nincs kráterárnyék; a torzítás középpontja bizonytalanabb, mint k1.
+
+Mért k1: h001 +0,079 (a két félből 0,079 / 0,079), beegett +0,097 (0,098 / 0,098). A kész képek utólagos,
+kráterekből számolt javítását is kipróbáltuk. Elvetettük, mert a vándorlásból mért adatok nem igazolták.
+
 ## v0.10.1 – pontosabb feliratok: libráció + lencsetorzítás modell
 
 A v0.10 homográfiája a h001-en 7%-kal összenyomta a korongot, pedig a megvilágított perem 160°-on át
@@ -298,8 +328,8 @@ lencsetorzítás**: a korong belseje a peremhez képest elcsúszik.
 | 2026-01-12 (sarló, időpont nélkül) | 5 (14-ből) | 0,050 | |
 | beegett (telihold) | 2 | – | nem igazolható → homográfia |
 
-A k1 minden igazolt felvételen pozitív (0,05–0,08), tehát a kész stack is őriz párnás torzítást, amelyet
-a vándorlásból dolgozó önkalibráció nem lát. A stack geometriáját ez a változat **nem** módosítja.
+A k1 minden igazolt felvételen pozitív (0,05–0,08), tehát a kész stack is őriz párnás torzítást. Ezt a
+v0.11 `--geometria` kapcsolója javítja.
 
 ## v0.10 – holdfelszíni alakzatok automatikus feliratozása (`_feliratozott`)
 
@@ -565,6 +595,7 @@ Példa: a mintavideóra 36 px-es AP-boxot, 13 px-es keresést, erős élesítés
 | `--no-flat` | | a vinyettálás-korrekció kikapcsolása |
 | `--sharpen-mode` | auto | `auto`: dekonvolúció a Hold pereméből mért PSF-fel (lásd v0.6); `wavelet`: a régi kézi élesítés |
 | `--sharpen` | 2.0,1.5,1.2,1.0 | wavelet-rétegek erőssége (1 = változatlan), csak a fényességcsatornán; csak `wavelet` módban, vagy ha a perem nem mérhető |
+| `--geometria` | ki | sugárirányú lencsetorzítás-modell a polinom helyett (valódi Hold-arányok) |
 | `--no-distortion` | | a szenzorhoz kötött torzítás önkalibrációjának kikapcsolása |
 | `--dist-deg` | 3 | a torzításpolinom foka (2–4) |
 | `--stretch` | | automatikus széthúzás fej-térrel; **alapból ki**, a fényesség megegyezik a bemenetével |

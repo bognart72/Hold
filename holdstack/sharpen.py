@@ -207,6 +207,23 @@ def limb_psf_map(L, mask, sector_deg=30, min_sectors=4, sat=0.97, rel=0.3):
     return s0, m, info
 
 
+def geometry_psf_map(L, mask, dist, origin, scale, psf, pmap=None):
+    """A peremen mért PSF átvitele a korong belsejére, ha a stack radiális torzításjavítással készült:
+    a javítás a peremet összehúzza, a közepet nagyítja, ezért ugyanaz a szenzor-elmosás belül több
+    vászon-px. A peremprofil sugárirányú, a PSF-et a két irány mértani közepével visszük át.
+    origin, scale: kimeneti px -> torzítatlan koordináta (u = origin + px / scale)."""
+    g = _limb_geom(L, mask)
+    if g is None:
+        return pmap
+    cx, cy, R, ang, _ = g
+    f = lambda x, y: dist.local_scale(origin[0] + np.asarray(x) / scale, origin[1] + np.asarray(y) / scale)
+    rs = float(np.mean(f(cx + R * np.cos(ang), cy + R * np.sin(ang))[0]))
+    yy, xx = np.mgrid[0:L.shape[0], 0:L.shape[1]].astype(np.float64)
+    a, b = f(xx, yy)
+    k = np.clip(rs / np.sqrt(a * b), 0.7, 1.4).astype(np.float32)
+    return k * (np.float32(psf) if pmap is None else pmap)
+
+
 def rl_deconv_sv(L, sig_map, iters=25, clip=1.6, step=0.2):
     """Helyfüggő Richardson–Lucy: a PSF szigmája pixelenként sig_map. Modell (Nagy–O'Leary):
     A·u = Σ_k w_k·(G_k ∗ u), a w_k a szigma-szintek közti lineáris súlyok (egységbontás);

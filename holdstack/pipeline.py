@@ -72,7 +72,7 @@ class Config:
     processes: bool = True         # AP-mérés külön folyamatokban (GIL nélkül, valódi párhuzamosság)
     feliratozas: bool = True       # külön _feliratozott kép: holdfelszíni alakzatok neve (Hold)
     ido: str = ""                  # felvétel ideje kézzel (ha a metaadatból nem olvasható)
-    geometria: bool = False        # sugárirányú torzításmodell a polinom helyett: a Hold arányai is helyesek (Hold)
+    geometria: bool = True         # sugárirányú torzításmodell a polinom helyett: a Hold arányai is helyesek (Hold)
     kiegyenlites: bool = True      # külön _kiegyenlitett kép: kivilágosítás + színegyensúly (Hold)
     stretch: bool = False          # automatikus széthúzás (alapból KI: a fényesség = a bemenetével)
     sigma_clip: float = 2.5        # pixelenkénti kiugróérték-szűrés a stackben (0 = ki; mért alap: 2.5)

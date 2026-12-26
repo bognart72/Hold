@@ -70,9 +70,9 @@ def main():
                    help="ne készüljön _feliratozott (holdfelszíni alakzatok nevével ellátott) kép")
     p.add_argument("--ido", default="", help="a felvétel ideje, ha a metaadatból nem olvasható "
                    "(helyi idő: \"2026-12-24 20:15\", vagy ISO időzónával)")
-    p.add_argument("--geometria", action="store_true",
+    p.add_argument("--geometria", action=argparse.BooleanOptionalAction, default=True,
                    help="sugárirányú lencsetorzítás-modell a polinom helyett, a Hold vándorlásából mérve: "
-                        "a Hold arányai is helyesek (Hold; ha nem mérhető, marad a polinom)")
+                        "a Hold arányai is helyesek (Hold; alapból be; ha nem mérhető, marad a polinom)")
     p.add_argument("--no-kiegyenlites", dest="kiegyenlites", action="store_false",
                    help="ne készüljön a normalizált ág (_kiegyenlitett_stack/_elesitett/_wavelet/_mineral)")
     p.add_argument("--no-psf-helyfuggo", dest="psf_helyfuggo", action="store_false",
